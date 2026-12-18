@@ -77,10 +77,13 @@ apply_results(model, run)  # record results into the model, idempotent
 
 Each requirement verdict carries the metric key, operator, threshold,
 actual value, and margin. `passed` is true when no executed rung errored and
-every authoritative (highest-fidelity executed) `must`-severity verdict
-passes. Metrics that are absent, non-numeric, or unit-incompatible yield
+every authoritative `must`-severity verdict passes. Each analysis is judged by
+its highest executed rung. When several analyses verify one requirement, the
+worst of their verdicts is authoritative, so a failing cross-check fails the
+requirement even if another analysis passes. Metrics that are absent, non-numeric, or unit-incompatible yield
 `unknown`, which does not pass. Engine exceptions and per-rung timeouts are
-captured per rung, never raised. Pass `cache={}` to reuse results across runs
+captured per rung, never raised. A timed-out engine is abandoned, not killed:
+its thread keeps running until the process exits. Pass `cache={}` to reuse results across runs
 keyed by engine name, version, and payload hash.
 
 Write-back records each checked metric as an attribute on its analysis with a

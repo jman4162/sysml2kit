@@ -35,7 +35,8 @@ https://jman4162.github.io/sysml2kit/
   pydantic models, with an opaque passthrough for elements outside the subset
   so richer models survive a round trip.
 - **Textual notation writer & pluggable parsers**: deterministic `.sysml`
-  output with reserved-keyword quoting and comment-preserving `fmt` gating.
+  output with reserved-keyword quoting. `fmt` refuses a rewrite that would drop
+  comments, expressions, or constructs outside the subset.
   Parsing delegates to pluggable backends (`sysml2kit.backends` entry points;
   `pip install sysml2kit[parse]` installs [sysmlpy](https://github.com/mycr0ft/sysmlpy)).
 - **JSON interchange**: read/write the Systems Modeling API serialization with
