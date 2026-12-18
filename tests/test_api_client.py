@@ -179,3 +179,51 @@ def test_transient_retry_and_network_error_wrapping():
     respx.get(f"{BASE}/projects/fail").mock(side_effect=httpx.ConnectError("refused"))
     with SysMLApiClient(BASE, max_retries=0) as client, pytest.raises(ApiError, match="refused"):
         client.get_project("fail")
+
+
+def _page(link):
+    return httpx.Response(200, json=[{"@id": "p1", "name": "A"}], headers={"Link": link})
+
+
+@respx.mock
+def test_pagination_never_sends_the_token_to_another_host():
+    respx.get(f"{BASE}/projects").mock(
+        return_value=_page('<https://elsewhere.example.test/projects?page=2>; rel="next"')
+    )
+    other = respx.get("https://elsewhere.example.test/projects").mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    with SysMLApiClient(BASE, token="sekrit") as client, pytest.raises(ApiError, match="next"):
+        client.list_projects()
+    assert not other.called
+
+
+@respx.mock
+def test_pagination_refuses_another_port():
+    respx.get(f"{BASE}/projects").mock(
+        return_value=_page('<https://sysml.example.test:8443/projects?page=2>; rel="next"')
+    )
+    with SysMLApiClient(BASE) as client, pytest.raises(ApiError, match="next"):
+        client.list_projects()
+
+
+@respx.mock
+def test_pagination_upgrades_http_links_from_a_tls_proxy():
+    respx.get(f"{BASE}/projects", params={"page": "2"}).mock(
+        return_value=httpx.Response(200, json=[{"@id": "p2", "name": "B"}])
+    )
+    respx.get(f"{BASE}/projects").mock(
+        return_value=_page('<http://sysml.example.test/projects?page=2>; rel="next"')
+    )
+    with SysMLApiClient(BASE) as client:
+        assert [p.id for p in client.list_projects()] == ["p1", "p2"]
+
+
+@respx.mock
+def test_pagination_resolves_relative_links_under_a_base_path():
+    respx.get(f"{BASE}/api/projects", params={"page": "2"}).mock(
+        return_value=httpx.Response(200, json=[{"@id": "p2", "name": "B"}])
+    )
+    respx.get(f"{BASE}/api/projects").mock(return_value=_page('</api/projects?page=2>; rel="next"'))
+    with SysMLApiClient(f"{BASE}/api") as client:
+        assert [p.id for p in client.list_projects()] == ["p1", "p2"]
