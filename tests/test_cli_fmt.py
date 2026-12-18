@@ -157,3 +157,62 @@ def test_fmt_refuses_silently_deleting_comments(tmp_path):
     override = runner.invoke(app, ["fmt", str(f), "--lossy"])
     assert override.exit_code == 0
     assert "//" not in f.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        (
+            "package P {\n    doc /* the antenna's gain */\n    // keep me\n"
+            "    part def A { doc /* the array's size */ }\n}\n"
+        ),
+        'package P {\n    attribute s = "it\'s";\n    // keep me\n    attribute t = "that\'s";\n}\n',
+        "package P {\n    /* plain block note */\n    part b;\n}\n",
+        "package P {\n    //* multi-line\n       note */\n    part b;\n}\n",
+    ],
+    ids=["apostrophes-in-docs", "apostrophes-in-strings", "block", "multiline-note"],
+)
+def test_fmt_refuses_when_a_comment_would_be_lost(tmp_path, src):
+    f = tmp_path / "m.sysml"
+    f.write_text(src, encoding="utf-8")
+    result = runner.invoke(app, ["fmt", str(f)])
+    assert result.exit_code == 1, f.read_text(encoding="utf-8")
+    assert "comments" in result.output
+    assert f.read_text(encoding="utf-8") == src
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "package P {\n    doc /* see https://example.com/spec // really */\n    part b;\n}\n",
+        "package P {\n    doc\n        /* on the next line */\n    part b;\n}\n",
+        'package P {\n    attribute url = "https://example.com";\n}\n',
+        "package P {\n    attribute f = 1.5e-3 [Hz];\n    attribute g = -16.0 [dB];\n}\n",
+    ],
+    ids=["url-in-doc", "doc-on-next-line", "url-in-string", "scientific-and-signed"],
+)
+def test_fmt_accepts_lossless_files(tmp_path, src):
+    f = tmp_path / "m.sysml"
+    f.write_text(src, encoding="utf-8")
+    result = runner.invoke(app, ["fmt", str(f)])
+    assert result.exit_code == 0, result.output
+
+
+def test_fmt_refuses_to_drop_an_attribute_expression(tmp_path):
+    src = "package P {\n    attribute a = 1.0;\n    attribute b = a + 2.0;\n}\n"
+    f = tmp_path / "m.sysml"
+    f.write_text(src, encoding="utf-8")
+    result = runner.invoke(app, ["fmt", str(f)])
+    assert result.exit_code == 1
+    assert f.read_text(encoding="utf-8") == src
+
+
+def test_fmt_keeps_constraint_logic(tmp_path):
+    f = tmp_path / "m.sysml"
+    f.write_text(
+        "package P {\n    attribute enabled = true;\n    constraint c { not enabled }\n}\n",
+        encoding="utf-8",
+    )
+    result = runner.invoke(app, ["fmt", str(f)])
+    assert result.exit_code == 0, result.output
+    assert "not enabled" in f.read_text(encoding="utf-8")

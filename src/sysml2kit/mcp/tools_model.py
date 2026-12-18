@@ -26,6 +26,15 @@ logger = logging.getLogger(__name__)
 mcp = get_mcp()
 
 ModelPath = Annotated[str, Field(description="Model file path: .json interchange or .sysml text")]
+AllowLossy = Annotated[
+    bool,
+    Field(
+        description=(
+            "Overwrite a .sysml input even if that deletes content the model cannot "
+            "represent, such as comments and state machines"
+        )
+    ),
+]
 OutPath = Annotated[
     str, Field(description="Output file path inside workspace; parent dirs created")
 ]
@@ -290,7 +299,7 @@ async def model_edit(
         str,
         Field(
             description=(
-                "JSON array of edit ops (add_pkg, add_part_def, add_part, add_port_def, "
+                "JSON array of edit ops (add_package, add_part_def, add_part, add_port_def, "
                 "add_port, add_interface_def, add_connect, add_attr_def, add_attr, set_attr, "
                 "add_req_def, add_req, add_constraint, add_analysis_def, add_analysis, "
                 "add_verification_def, add_verification, add_metadata_def, add_metadata, "
@@ -307,6 +316,7 @@ async def model_edit(
     stable_ids: Annotated[
         bool, Field(description="Rewrite ids as UUIDv5 name hashes before saving")
     ] = False,
+    allow_lossy: AllowLossy = False,
 ) -> dict[str, Any]:
     """Apply a batch of structured authoring operations to a model and validate it."""
     logger.info("model_edit %s", path)
@@ -324,7 +334,14 @@ async def model_edit(
                 raise TypeError("each operation in operations_json must be a JSON object")
             touched.append(_apply_edit_operation(model, op))
         target = out or path
-        saved = save_model_file(model, target, fmt="auto", stable_ids=stable_ids)
+        saved = save_model_file(
+            model,
+            target,
+            fmt="auto",
+            stable_ids=stable_ids,
+            inputs=(path,),
+            allow_lossy=allow_lossy,
+        )
         issues = validate(model)
         errors = sum(1 for i in issues if i.severity == "error")
         return {
@@ -550,6 +567,7 @@ async def model_export(
     stable_ids: Annotated[
         bool, Field(description="Rewrite ids as UUIDv5 name hashes before export")
     ] = False,
+    allow_lossy: AllowLossy = False,
 ) -> dict[str, Any]:
     """Convert a model file to interchange JSON or textual notation."""
     logger.info("model_export %s -> %s (%s)", path, out, to)
@@ -558,7 +576,14 @@ async def model_export(
         if to not in ("json", "sysml"):
             raise ValueError("to must be 'json' or 'sysml'")
         model = _load(path)
-        saved = save_model_file(model, out, fmt=to, stable_ids=stable_ids)  # type: ignore[arg-type]
+        saved = save_model_file(
+            model,
+            out,
+            fmt=to,  # type: ignore[arg-type]
+            stable_ids=stable_ids,
+            inputs=(path,),
+            allow_lossy=allow_lossy,
+        )
         logger.info("model_export ok: %s", saved)
         return {
             "status": "ok",

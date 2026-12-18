@@ -178,7 +178,7 @@ async def requirements_verify(
             )
         if write_back_out:
             apply_results(model, run)
-            saved = save_model_file(model, write_back_out, fmt="auto")
+            saved = save_model_file(model, write_back_out, fmt="auto", inputs=(path, *extras))
             result["write_back"] = str(saved)
         logger.info("requirements_verify: passed=%s", run.passed)
         return result
