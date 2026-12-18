@@ -125,6 +125,26 @@ class SysMLApiClient:
         response = self._request("GET", path, params=params, retry=True)
         return response.json()
 
+    def _next_url(self, response: httpx.Response) -> str | None:
+        """Resolve the next-page link, refusing any origin but the configured server.
+
+        The client attaches the bearer token to every request, so following a
+        link to another host would hand that host the token.
+        """
+        link = _next_link(response)
+        if link is None:
+            return None
+        base = httpx.URL(self._base_url)
+        target = response.url.join(link)
+        if (base.scheme, target.scheme, target.port) == ("https", "http", None):
+            # Servers behind a TLS-terminating proxy advertise http links.
+            target = target.copy_with(scheme="https")
+        if (target.scheme, target.host, target.port) != (base.scheme, base.host, base.port):
+            raise ApiError(
+                0, f"refusing next-page link to {target.scheme}://{target.netloc.decode()}"
+            )
+        return str(target)
+
     def _get_paginated(self, path: str) -> list[Any]:
         """Follow RFC-5988 ``Link: <...>; rel="next"`` pagination across all pages."""
         items: list[Any] = []
@@ -144,7 +164,7 @@ class SysMLApiClient:
                 items.extend(body)
             else:
                 items.append(body)
-            next_url = _next_link(response)
+            next_url = self._next_url(response)
         return items
 
     def _post(self, path: str, payload: Any, *, params: dict[str, Any] | None = None) -> Any:
