@@ -16,10 +16,14 @@ Engine metrics may be plain numbers (interpreted in the requirement's units)
 or unit-annotated ``{"value": ..., "unit": ...}`` / ``(value, unit)`` pairs,
 which are converted to the requirement's threshold unit via ``sysml2kit.units``.
 
+Rungs are only comparable within one analysis. When several analyses verify the
+same requirement, each is judged by its own highest executed rung and the worst
+of those verdicts stands, so a failing cross-check is never hidden by a longer
+ladder elsewhere.
+
 Engine exceptions and optional per-rung timeouts are captured per rung, never
-raised. ``apply_results`` writes the highest-fidelity (by ladder rank, never
-wall-clock jitter) verdict per requirement back into the model with provenance,
-idempotently.
+raised. ``apply_results`` writes that verdict per requirement back into the
+model with provenance, idempotently.
 """
 
 from __future__ import annotations
@@ -27,9 +31,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeoutError
+import queue
+import threading
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
@@ -108,16 +112,21 @@ class VerificationRun(BaseModel):
 
     @property
     def authoritative_verdicts(self) -> dict[str, RequirementVerdict]:
-        """Highest-fidelity executed verdict per requirement id (by ladder rank)."""
-        return _authoritative_verdicts(self)
+        """The verdict that stands for each requirement id.
+
+        Each analysis is judged by its highest executed rung; across analyses
+        the worst status wins (fail, then unknown, then pass).
+        """
+        return _worst_across_analyses(self.requirements)
 
     @property
     def passed(self) -> bool:
         """True when no executed rung errored and every authoritative must-verdict passes."""
         if any(a.error for a in self.analyses):
             return False
-        authoritative = _authoritative_verdicts(self)
-        return all(v.status == "pass" for v in authoritative.values() if v.severity == "must")
+        return all(
+            v.status == "pass" for v in self.authoritative_verdicts.values() if v.severity == "must"
+        )
 
 
 def _margin(op: Op, threshold: float, actual: float) -> float:
@@ -398,15 +407,9 @@ def _run_escalation(
     # Iteratively escalate the highest-priority must requirement to the next
     # unexecuted rung on its analysis until no affordable rungs remain.
     while True:
-        current_verdicts = _verdicts_for(specs, run.analyses, base_fidelity)
-        latest_by_req: dict[str, RequirementVerdict] = {}
-        for v in current_verdicts:
-            prev = latest_by_req.get(v.requirement_id)
-            if prev is None or v.rung_index >= prev.rung_index:
-                latest_by_req[v.requirement_id] = v
-
+        latest = _highest_rung_per_analysis(_verdicts_for(specs, run.analyses, base_fidelity))
         candidates = sorted(
-            (v for v in latest_by_req.values() if v.severity == "must" and v.margin is not None),
+            (v for v in latest if v.severity == "must" and v.margin is not None),
             key=_escalation_priority,
         )
         escalated_this_round = False
@@ -470,17 +473,30 @@ def _cache_key(engine_name: str, version: str, payload: dict[str, Any]) -> str:
 
 
 def _invoke_with_timeout(engine: Any, payload: dict[str, Any], timeout_s: float | None) -> Any:
+    """Call an engine, giving up after ``timeout_s``.
+
+    Python cannot kill a thread, so a timed-out engine is abandoned rather than
+    stopped. The worker is a daemon thread because a pool worker would be joined
+    at interpreter exit, and a hung engine would then hang the process.
+    """
     if timeout_s is None:
         return engine(payload)
-    pool = ThreadPoolExecutor(max_workers=1)
-    future = pool.submit(engine, payload)
+    outcome: queue.SimpleQueue[tuple[Any, BaseException | None]] = queue.SimpleQueue()
+
+    def work() -> None:
+        try:
+            outcome.put((engine(payload), None))
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the calling thread
+            outcome.put((None, exc))
+
+    threading.Thread(target=work, name="sysml2kit-engine", daemon=True).start()
     try:
-        return future.result(timeout=timeout_s)
-    except FuturesTimeoutError as exc:
-        future.cancel()
-        raise TimeoutError(f"engine timed out after {timeout_s:g}s") from exc
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        result, error = outcome.get(timeout=timeout_s)
+    except queue.Empty:
+        raise TimeoutError(f"engine timed out after {timeout_s:g}s") from None
+    if error is not None:
+        raise error
+    return result
 
 
 def _run_binding(
@@ -547,35 +563,52 @@ def _rank_key(verdict: RequirementVerdict) -> tuple[int, float]:
     return (verdict.rung_index, verdict.declared_cost_s or 0.0)
 
 
-def _authoritative_verdicts(run: VerificationRun) -> dict[str, RequirementVerdict]:
-    """Highest-fidelity verdict per requirement (by ladder rank & declared cost)."""
-    best: dict[str, RequirementVerdict] = {}
-    for verdict in run.requirements:
-        current = best.get(verdict.requirement_id)
+def _highest_rung_per_analysis(
+    verdicts: Iterable[RequirementVerdict],
+) -> list[RequirementVerdict]:
+    """Keep the top executed rung for each (requirement, analysis) pair."""
+    top: dict[tuple[str, str], RequirementVerdict] = {}
+    for verdict in verdicts:
+        key = (verdict.requirement_id, verdict.analysis)
+        current = top.get(key)
         if current is None or _rank_key(verdict) >= _rank_key(current):
-            best[verdict.requirement_id] = verdict
-    return best
+            top[key] = verdict
+    return list(top.values())
+
+
+_STATUS_RANK = {"pass": 0, "unknown": 1, "fail": 2}
+
+
+def _worst_across_analyses(
+    verdicts: Iterable[RequirementVerdict],
+) -> dict[str, RequirementVerdict]:
+    """One verdict per requirement: each analysis's top rung, then the worst status."""
+    worst: dict[str, RequirementVerdict] = {}
+    for verdict in _highest_rung_per_analysis(verdicts):
+        current = worst.get(verdict.requirement_id)
+        if current is None or (_STATUS_RANK[verdict.status], _rank_key(verdict)) >= (
+            _STATUS_RANK[current.status],
+            _rank_key(current),
+        ):
+            worst[verdict.requirement_id] = verdict
+    return worst
 
 
 def _best_verdicts(run: VerificationRun) -> dict[str, RequirementVerdict]:
-    """Highest-fidelity checked verdict per requirement (deterministic by ladder rank)."""
-    best: dict[str, RequirementVerdict] = {}
-    for verdict in run.requirements:
-        if verdict.status == "unknown" or verdict.actual is None:
-            continue
-        current = best.get(verdict.requirement_id)
-        if current is None or _rank_key(verdict) >= _rank_key(current):
-            best[verdict.requirement_id] = verdict
-    return best
+    """Pick the verdict to write back per requirement, ignoring rungs with no value."""
+    return _worst_across_analyses(
+        v for v in run.requirements if v.status != "unknown" and v.actual is not None
+    )
 
 
 def apply_results(model: Model, run: VerificationRun) -> int:
     """Write run results back into the model; returns the element count added.
 
-    The highest-fidelity checked verdict per requirement is recorded: each
-    metric becomes an attribute on its analysis (with a provenance
-    ``source``), each verdict a ``verificationVerdict`` metadata on its
-    requirement. Idempotent: prior results of the same names are removed.
+    Each analysis is represented by its highest checked rung, and the worst of
+    those verdicts is recorded per requirement: its metric becomes an attribute
+    on its analysis (with a provenance ``source``), the verdict a
+    ``verificationVerdict`` metadata on its requirement. Idempotent: prior
+    results of the same names are removed.
     """
     added = 0
     analyses = {model.qualified_name(el): el for el in model.elements.values()}

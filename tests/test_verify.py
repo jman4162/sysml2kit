@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from importlib import metadata as importlib_metadata
 
 import pytest
@@ -574,3 +576,102 @@ def test_verification_case_usage_binding():
     builder.metadata(model, ver, {"engine": "fake"}, name="verificationBinding")
     run = run_verification(model, registry=registry_with({"m": 2.0}))
     assert run.passed is True
+
+
+def two_analysis_model(*analyses):
+    """One must-requirement (margin >= 3) verified by each (name, [(engine, cost), ...])."""
+    model = Model()
+    pkg = builder.pkg(model, "P")
+    binding_def = builder.metadata_def(model, "verificationBinding", owner=pkg)
+    part = builder.part(model, "sys", owner=pkg)
+    req = builder.req(model, "R1", "Margin", owner=pkg, subject=part)
+    builder.attr(model, "metricKey", "margin", owner=req)
+    builder.attr(model, "threshold", 3.0, owner=req)
+    builder.attr(model, "op", ">=", owner=req)
+    for name, rungs in analyses:
+        analysis = builder.analysis(model, name, owner=pkg, subject=part)
+        builder.verify(model, source=analysis, target=req, owner=pkg)
+        for index, (engine, cost) in enumerate(rungs):
+            builder.metadata(
+                model,
+                analysis,
+                {"engine": engine, "fidelity": f"rung{index}", "costSeconds": cost},
+                owner=pkg,
+                name=f"{name}_b{index}",
+                definition=binding_def,
+            )
+    return model
+
+
+def good_bad_registry():
+    registry = EngineRegistry()
+    registry.register("good", lambda p: {"margin": 5.0})
+    registry.register("bad", lambda p: {"margin": -9.0})
+    return registry
+
+
+@pytest.mark.parametrize(
+    "analyses",
+    [
+        [("a", [("bad", 0.0)]), ("b", [("good", 0.0)])],
+        [("a", [("good", 0.0)]), ("b", [("bad", 0.0)])],
+        [("crosscheck", [("bad", 0.0)]), ("ladder", [("good", 0.0), ("good", 1.0)])],
+    ],
+    ids=["fail-then-pass", "pass-then-fail", "single-rung-fail-vs-ladder"],
+)
+def test_failing_analysis_is_not_masked_by_another_analysis(analyses):
+    run = run_verification(two_analysis_model(*analyses), registry=good_bad_registry())
+    assert run.passed is False
+    assert run.authoritative_verdicts["R1"].status == "fail"
+
+
+def test_unknown_analysis_is_not_masked_by_a_passing_one():
+    registry = good_bad_registry()
+    registry.register("silent", lambda p: {})
+    model = two_analysis_model(("a", [("silent", 0.0)]), ("b", [("good", 0.0)]))
+    run = run_verification(model, registry=registry)
+    assert run.passed is False
+    assert run.authoritative_verdicts["R1"].status == "unknown"
+
+
+def test_write_back_records_the_failing_analysis():
+    model = two_analysis_model(("a", [("bad", 0.0)]), ("b", [("good", 0.0)]))
+    apply_results(model, run_verification(model, registry=good_bad_registry()))
+    (verdict,) = model.find(name="verificationVerdict")
+    assert verdict.values["status"] == "fail"
+
+
+def test_escalation_climbs_a_failing_ladder_beside_an_exhausted_analysis():
+    model = two_analysis_model(
+        ("ladder", [("bad", 0.0), ("good", 1.0)]), ("single", [("good", 0.0)])
+    )
+    run = run_verification(model, registry=good_bad_registry(), policy="escalate", budget_s=10.0)
+    executed = {(a.analysis, a.fidelity) for a in run.analyses}
+    assert ("P::ladder", "rung1") in executed
+    assert run.passed is True
+
+
+def test_timed_out_engine_does_not_keep_the_process_alive():
+    code = (
+        "import time\n"
+        "from sysml2kit.verify.runner import _invoke_with_timeout\n"
+        "try:\n"
+        "    _invoke_with_timeout(lambda p: time.sleep(60), {}, 0.2)\n"
+        "except TimeoutError as exc:\n"
+        "    print(exc)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=30, check=True
+    )
+    assert "timed out after 0.2s" in proc.stdout
+
+
+def test_engine_error_under_a_timeout_is_captured():
+    registry = EngineRegistry()
+
+    def broken(payload):
+        raise RuntimeError("solver diverged")
+
+    registry.register("fake", broken)
+    run = run_verification(bound_model(), registry=registry, timeout_s=5.0)
+    assert run.analyses[0].error == "RuntimeError: solver diverged"
