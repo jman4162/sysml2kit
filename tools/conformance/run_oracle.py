@@ -9,9 +9,16 @@ pinned sha256.
 Invocation contract (verified against windtrader-java v0.1.1):
 ``java -jar <jar> check`` with the file content on **stdin**; exit 0 = valid
 syntax, 2 = rejected, 3 = tool error. Requires Java 21.
+
+The jar runs the pilot without the KerML standard library, so it crashes on
+unit annotations (``[kg]``) and on every operator, including a minus sign, and
+checks nothing reliably after the crash. A crash alone therefore proves nothing:
+the text is checked again with units and signs removed, and other operators are
+confined to one small generated case.
 """
 
 import hashlib
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -25,6 +32,12 @@ JAR_URL = (
     "v0.1.1/windtrader-java-0.1.1.jar"
 )
 JAR_SHA256 = "0f9eeed46929c41f6cf9257a1551593509fc73312f3724082ed66e5b6ab9038f"
+
+
+#: Units and signs as the writer emits them: ``= -5.0 [kg]``.
+UNIT_OR_SIGN = re.compile(r"(?<=\d) \[[^\]]+\]|(?<== )-(?=\d)")
+#: The one generated case allowed to crash with no units or signs to remove.
+OPERATOR_CASE = "<writer:OperatorExpressions>"
 
 
 def fetch_jar() -> Path:
@@ -60,14 +73,13 @@ def check_text(jar: Path, label: str, text: str) -> str:
     if proc.returncode == 0:
         return "ok"
     if proc.returncode == 2:
-        if "error: line=" in output:
-            print(output)
-            return "rejected"
-        if "ValueConverterException" in output and "NullPointerException" in output:
-            # The jar runs the pilot without the KerML standard library, so
-            # unit-literal annotations ([kg]) NPE inside its semantic layer.
-            # Valid syntax, known tool limitation - not a rejection of ours.
-            return "limitation"
+        if "NullPointerException" in output:
+            simplified = UNIT_OR_SIGN.sub("", text)
+            if simplified != text:
+                status = check_text(jar, label, simplified)
+                return "limitation" if status == "ok" else status
+            if label == OPERATOR_CASE and "error: line=" not in output:
+                return "limitation"
         print(output)
         return "rejected"
     print(f"[oracle] tool error on {label} (is Java 21 installed?)", file=sys.stderr)
@@ -81,7 +93,10 @@ def check_file(jar: Path, path: Path) -> str:
 
 
 def _generated_writer_cases() -> list[tuple[str, str]]:
-    """Build programmatic models covering the full pragmatic profile and emit .sysml."""
+    """Build programmatic models covering the full pragmatic profile and emit .sysml.
+
+    The main suite avoids units and operators so that the pilot checks all of it.
+    """
     from sysml2kit.model import Model, builder
     from sysml2kit.text import write_model
 
@@ -108,7 +123,7 @@ def _generated_writer_cases() -> list[tuple[str, str]]:
         model, "REQ-001", "MinGain", owner=pkg, text="Gain >= 15 dB.", subject=amp, definition=req_d
     )
     req2 = builder.req(model, "REQ-002", "DerivedGain", owner=pkg, text="Sub-requirement.")
-    builder.constraint(model, "GainBound", "enabled == true", owner=req1)
+    builder.constraint(model, "GainBound", "enabled", owner=req1)
 
     ana = builder.analysis(
         model, "gainAnalysis", owner=pkg, subject=amp, objective="Compute gain.", definition=ana_d
@@ -134,7 +149,15 @@ def _generated_writer_cases() -> list[tuple[str, str]]:
         name="analyticBinding",
         definition=binding_def,
     )
-    return [("<writer:ConformanceSuite>", write_model(model))]
+
+    operators = Model()
+    op_pkg = builder.pkg(operators, "Operators")
+    builder.attr(operators, "enabled", True, owner=op_pkg)
+    builder.constraint(operators, "Bound", "enabled == true", owner=op_pkg)
+    return [
+        ("<writer:ConformanceSuite>", write_model(model)),
+        (OPERATOR_CASE, write_model(operators)),
+    ]
 
 
 def main() -> int:
@@ -154,12 +177,12 @@ def main() -> int:
     for f in files:
         status = check_file(jar, f)
         counts[status] += 1
-        label = {"limitation": "ok (known unit-literal limitation)"}.get(status, status)
+        label = {"limitation": "ok (known unit/operator limitation)"}.get(status, status)
         print(f"[oracle] {f.relative_to(ROOT)}: {label}")
     for name, text in generated:
         status = check_text(jar, name, text)
         counts[status] += 1
-        label = {"limitation": "ok (known unit-literal limitation)"}.get(status, status)
+        label = {"limitation": "ok (known unit/operator limitation)"}.get(status, status)
         print(f"[oracle] {name}: {label}")
     total = len(files) + len(generated)
     print(

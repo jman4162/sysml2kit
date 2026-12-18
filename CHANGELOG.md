@@ -92,7 +92,9 @@ a text round trip that refuses to lose content.
     running MCP/YAML/NetworkX/parse with an 85% coverage floor, and gated
     `release.yml` on full verification + clean-venv wheel smoke tests.
   - Extended `tools/conformance/run_oracle.py` to validate dynamically generated
-    writer output and run on PRs touching `text/`; refreshed fixtures; added
+    writer output and run on PRs touching `text/`. It now checks a file again
+    without units and signs when the pilot crashes on them; before, a crash hid
+    any error after it. Refreshed fixtures; added
     the `Documentation` URL and `types-PyYAML` hook.
 
 ## 0.4.0 — 2026-08-21
