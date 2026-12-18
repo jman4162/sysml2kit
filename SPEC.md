@@ -40,7 +40,12 @@ not drop elements the profile lacks classes for.
 - **Feature typing is a field, not a relationship element.** A usage carries
   `definition: Ref | None` instead of an owned `FeatureTyping` element.
 - **Multiplicity is opaque text** (`"[1..4]"`), not a modeled expression.
-- **Constraint expressions are opaque strings** in v0.1; no expression tree.
+- **Constraint expressions are opaque strings**; no expression tree. The text
+  parser keeps an expression only when it can reproduce the source exactly,
+  and otherwise drops it with a logged warning.
+- **Attribute values are literals.** A computed value (`= a + 2.0`) parses as no
+  value, with a logged warning; it is never stored as a string or as one of its
+  operands.
 - **Units are strings on `AttributeValue`** (e.g. `"dBW"`), checked against
   pint on validation, not references into the ISQ/SI model libraries. The
   textual writer emits them in `[...]` value annotations.
@@ -57,8 +62,9 @@ ANTLR dict directly with no runtime monkey-patching.
 | names, short names, reserved keywords (quoted) | unnamed `dependency A to B;` statements (preserved as `OpaqueElement` on parse, not re-emitted as executable `verify`/`derive`; the writer emits named `verify_N`/`derive_N` dependencies) |
 | docs (package/part/requirement/attribute/connection scope) | metadata inside `analysis`/`part def` bodies (hence the package-level placement convention below) |
 | feature typing, incl. cross-package and scoped names | value provenance (`source`/`confidence` have no textual slot) |
-| multiplicity | |
-| attribute values (numbers, booleans, escaped strings) with units | |
+| multiplicity | computed attribute values (`= a + 2.0`) |
+| attribute values (numbers, booleans, escaped strings) with units | constraint expressions that use function calls |
+| constraint expressions built from operators, literals, and names | comments and `//` notes |
 | requirement subject (`subject b;` and `subject s : Type;`) and text | |
 | `connect a.pa to b.pb;` endpoints | |
 | `satisfy`, `verify`, `derive`, `allocate` | |
@@ -75,7 +81,8 @@ multi-package files with repeated short names resolve correctly.
 Consequence: **a `.sysml` file is a complete verification artifact** —
 `sysml2kit verify` on text produces the same verdicts as on interchange
 JSON. Remaining losses are pinned by tests in
-`tests/test_backend_fidelity.py`.
+`tests/test_backend_fidelity.py`. `sysml2kit fmt` and the MCP editing tools
+refuse to overwrite a file when any of them would apply.
 
 ## Identity and ownership
 

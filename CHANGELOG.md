@@ -1,16 +1,35 @@
 # Changelog
 
-## Unreleased (0.5.0)
+## 0.5.0 — 2026-12-18
 
-Hardening, security, and agentic-workflow release.
+Workspace-confined MCP authoring tools, corrected multi-fidelity verdicts, and
+a text round trip that refuses to lose content.
+
+**Breaking changes**
+
+- `VerificationRun.passed` judges each analysis by its highest executed rung. A
+  failing low rung no longer fails the run when a higher rung of the same
+  analysis passes. Separate analyses are never traded off against each other:
+  if any of them fails a `must` requirement, the run fails.
+- `sysml2kit verify` exits 1 when the model has no bindings, unless
+  `--allow-empty` is passed.
+- `sysml2kit fmt` refuses to drop comments, computed values, and constraint
+  expressions. 0.4.0 deleted them without a message. `--lossy` overrides.
+- MCP tools reject paths outside the workspace root, which defaults to the
+  working directory.
+- `to_networkx` returns a `MultiDiGraph`.
+- The `parse` extra needs `sysmlpy>=0.106.5,<0.107`.
+
+**Added and fixed**
 
 - **MCP server security & agentic authoring.** All MCP tools now enforce
   workspace containment (`--workspace` / `SYSML2KIT_WORKSPACE`, default `cwd`,
   rejecting absolute paths and symlinks outside the root) and offload blocking
   work via `asyncio.to_thread`. Three new tools complete the agent authoring
-  loop: `model_create`, `model_edit` (atomic batched structured mutations with
-  post-edit validation), and `model_query` (element search, inspection, and
-  change-impact tracing). `requirements_verify` adds multi-file `extra_paths`,
+  loop: `model_create`, `model_edit` (batched structured mutations with
+  post-edit validation; refuses to overwrite a `.sysml` input when that would
+  delete content, unless `allow_lossy` is set), and `model_query` (element
+  search, inspection, and change-impact tracing). `requirements_verify` adds multi-file `extra_paths`,
   `timeout_s`, and `junit`/`markdown`/`csv` report formats. `library_load`
   discovers libraries through the `sysml2kit.libraries` entry-point group
   instead of hardcoding `sysml2kit-rf-library`.
@@ -22,9 +41,9 @@ Hardening, security, and agentic-workflow release.
   MCP SDK 1.x (`FastMCP`) and 2.x (`MCPServer`) work cleanly.
 - **Verification engine correctness & capabilities.** `_best_verdicts` and
   `VerificationRun.passed` now follow deterministic ladder rank (`rung_index`,
-  `declared_cost_s`) instead of noisy wall-clock `measured_s`. Escalation
-  prioritizes failing requirements first, handles zero thresholds (`>= 0`)
-  instead of assigning `inf`, and iterates across 3+ rungs. Added unit-aware
+  `declared_cost_s`) instead of wall-clock `measured_s`, compared only within
+  one analysis. Escalation prioritizes failing requirements first, handles zero
+  thresholds (`>= 0`) instead of assigning `inf`, and iterates across 3+ rungs. Added unit-aware
   metric checking via `pint`, `modelRef.<dotted>` live attribute-to-payload
   bindings (with `[unit]` conversion), per-rung `timeout_s`, payload-hash
   caching, `VerificationCaseUsage` support, and JUnit XML / Markdown / CSV
@@ -37,7 +56,8 @@ Hardening, security, and agentic-workflow release.
   - Fixed boolean attribute parsing (`sysmlpy` `FeatureReferenceExpression`) and
     rendering (`true`/`false`), string/backslash escaping, SysML v2 reserved
     keyword quoting in `escape_name()`, `RequirementUsage.definition` output,
-    single-brace `ConstraintUsage` bodies, `doc /* ... */` comment sanitization,
+    single-brace `ConstraintUsage` bodies, constraint expressions (kept only
+    when they reproduce the source exactly), `doc /* ... */` comment sanitization,
     scoped typing/subject lookup, `subject s : Type;`, `:>>` metadata syntax,
     and opaque dependency preservation.
   - Added `VerificationCaseDefinition`/`VerificationCaseUsage`, missing builder
@@ -45,8 +65,8 @@ Hardening, security, and agentic-workflow release.
     and top-level `sysml2kit.load`/`save`/`validate`/`run_verification`.
   - Fixed RF decibel unit dimensions (`0 dBd == 2.1506 dBi`; `dBi`, `dBc`, and
     `dBK` no longer alias the same dimension).
-  - `sysml2kit fmt` now refuses to strip `//` and non-doc `/* */` comments
-    unless `--lossy` is passed.
+  - A computed attribute value such as `= 2 * 3` parses as no value with a
+    warning, so a requirement threshold never takes one operand as its value.
 - **Interchange, queries, validation, graph, views, API client.**
   - `model_from_json("{}")` raises `InterchangeError` (not `FileNotFoundError`),
     rejects duplicate IDs and ownership cycles, and preserves `OwningMembership`
@@ -59,19 +79,21 @@ Hardening, security, and agentic-workflow release.
   - Switched `to_networkx` to `MultiDiGraph` (preserving parallel edges and
     connections); fixed Mermaid reserved-ID/collision safety and added
     `include_untraced=True`.
-  - Added RFC-5988 `Link` pagination, transient retries, URL escaping,
+  - Added RFC-5988 `Link` pagination (same origin only, so the bearer token
+    stays with the configured server), transient retries, URL escaping,
     `defaultBranch`/`owningProject` modeling, `head_commit(branch=...)`,
     `query_elements()`, `create_branch()`, and `delete_project()` to
     `SysMLApiClient`; fixed `api pull` `--url` validation and `api push --create`
     ambiguity handling.
   - Wired `sysml2kit.backends` entry-point discovery.
 - **CI, release gating, conformance, metadata.**
-  - Added cross-OS core CI (`ubuntu`, `macos`, `windows`), an all-extras CI job
+  - Added cross-OS core CI (`ubuntu`, `macos`, `windows`), Python 3.14, an MCP
+    SDK 1.x job, an all-extras CI job
     running MCP/YAML/NetworkX/parse with an 85% coverage floor, and gated
     `release.yml` on full verification + clean-venv wheel smoke tests.
   - Extended `tools/conformance/run_oracle.py` to validate dynamically generated
-    writer output and run on PRs touching `text/`; refreshed fixtures; fixed
-    `CITATION.cff` email and added `Documentation` URL and `types-PyYAML` hook.
+    writer output and run on PRs touching `text/`; refreshed fixtures; added
+    the `Documentation` URL and `types-PyYAML` hook.
 
 ## 0.4.0 — 2026-08-21
 

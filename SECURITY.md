@@ -24,10 +24,11 @@ jhodge007@gmail.com. Expect an acknowledgment within a week.
 - **Verification engines and configs**: Models name engines by registry key
   only (`sysml2kit.engines` entry points), never importable code paths.
   `configRef` files are containment-checked inside the model file's directory.
-  Use `timeout_s` / `--timeout-s` when running untrusted or expensive solvers.
+  `timeout_s` / `--timeout-s` stops waiting for a slow engine but does not kill
+  it; run untrusted solvers in a separate process or container.
 - **API client**: `sysml2kit.api.SysMLApiClient` sends the bearer token you
   give it to the base URL you give it, over whatever scheme that URL uses.
-  Use HTTPS.
+  Use HTTPS. Pagination links to any other origin are refused.
 - **Parser DoS surface**: Model files are data, not code; the JSON and
   `.sysml` readers do not execute model content. The optional `sysmlpy`
   backend parses untrusted text with an ANTLR-generated parser; treat very
