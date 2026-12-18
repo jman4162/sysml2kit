@@ -109,3 +109,73 @@ def test_create_project():
     with SysMLApiClient(BASE) as client:
         project = client.create_project("New")
     assert project.id == "p3"
+
+
+@respx.mock
+def test_pagination_follows_next_links():
+    respx.get(f"{BASE}/projects", params={"page[after]": "p1"}).mock(
+        return_value=httpx.Response(200, json=[{"@id": "p2", "name": "Two"}])
+    )
+    respx.get(f"{BASE}/projects").mock(
+        return_value=httpx.Response(
+            200,
+            json=[{"@id": "p1", "name": "One"}],
+            headers={"Link": f'<{BASE}/projects?page%5Bafter%5D=p1>; rel="next"'},
+        )
+    )
+    with SysMLApiClient(BASE) as client:
+        projects = client.list_projects()
+    assert [p.id for p in projects] == ["p1", "p2"]
+
+
+@respx.mock
+def test_branch_head_query_delete_and_owning_project():
+    respx.get(f"{BASE}/projects/p1").mock(
+        return_value=httpx.Response(
+            200, json={"@id": "p1", "name": "P", "defaultBranch": {"@id": "b-main"}}
+        )
+    )
+    respx.get(f"{BASE}/projects/p1/branches").mock(
+        return_value=httpx.Response(
+            200, json=[{"@id": "b-main", "name": "main", "head": {"@id": "c-head"}}]
+        )
+    )
+    respx.get(f"{BASE}/projects/p1/commits/c-head").mock(
+        return_value=httpx.Response(200, json={"@id": "c-head", "owningProject": {"@id": "p1"}})
+    )
+    respx.post(f"{BASE}/projects/p1/branches").mock(
+        return_value=httpx.Response(200, json={"@id": "b-dev", "name": "dev"})
+    )
+    respx.post(f"{BASE}/projects/p1/query-results", params={"commitId": "c-head"}).mock(
+        return_value=httpx.Response(200, json=[{"@id": "e1", "@type": "PartUsage"}])
+    )
+    respx.delete(f"{BASE}/projects/p1").mock(return_value=httpx.Response(204))
+
+    with SysMLApiClient(BASE) as client:
+        proj = client.get_project("p1")
+        assert proj.default_branch == "b-main"
+        head = client.head_commit("p1", branch="main")
+        assert head.id == "c-head"
+        assert head.owning_project == "p1"
+        branch = client.create_branch("p1", "dev", head="c-head")
+        assert branch.id == "b-dev"
+        rows = client.query_elements("p1", "c-head", where={"@type": "PartUsage"})
+        assert len(rows) == 1
+        client.delete_project("p1")
+
+
+@respx.mock
+def test_transient_retry_and_network_error_wrapping():
+    route = respx.get(f"{BASE}/projects").mock(
+        side_effect=[
+            httpx.Response(503, text="busy"),
+            httpx.Response(200, json=[{"@id": "p1"}]),
+        ]
+    )
+    with SysMLApiClient(BASE, max_retries=1) as client:
+        assert [p.id for p in client.list_projects()] == ["p1"]
+    assert route.call_count == 2
+
+    respx.get(f"{BASE}/projects/fail").mock(side_effect=httpx.ConnectError("refused"))
+    with SysMLApiClient(BASE, max_retries=0) as client, pytest.raises(ApiError, match="refused"):
+        client.get_project("fail")

@@ -8,10 +8,10 @@ qualified names, for models whose parser regenerated the UUIDs. Semantic
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
-from sysml2kit.model.base import Element, Ref
+from sysml2kit.model.base import Element, OpaqueElement, Ref
 from sysml2kit.model.container import Model
 
 DiffKind = Literal["added", "removed", "changed", "moved"]
@@ -29,7 +29,27 @@ class DiffEntry:
 def _key_map(model: Model, by_name: bool) -> dict[str | UUID, UUID]:
     if not by_name:
         return {eid: eid for eid in model.elements}
-    return {model.qualified_name(eid): eid for eid in model.elements}
+    mapping: dict[str | UUID, UUID] = {}
+    seen: dict[str, int] = {}
+    for el in model.iter_elements():
+        qname = model.qualified_name(el)
+        count = seen.get(qname, 0)
+        seen[qname] = count + 1
+        key = qname if count == 0 else f"{qname}#{count}"
+        mapping[key] = el.element_id
+    return mapping
+
+
+def _strip_raw_ids(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            k: _strip_raw_ids(v)
+            for k, v in value.items()
+            if k not in ("@id", "owningRelatedElement")
+        }
+    if isinstance(value, list):
+        return [_strip_raw_ids(item) for item in value]
+    return value
 
 
 def _field_repr(element: Element, fieldname: str, model: Model) -> str:
@@ -68,14 +88,19 @@ def diff_models(a: Model, b: Model, *, by_name: bool = False) -> list[DiffEntry]
         # With name matching, refs differ whenever ids were regenerated; compare
         # them by the qualified name of what they point at instead.
         if by_name:
-            fields = [
-                f
-                for f in fields
-                if not (
-                    isinstance(getattr(ea, f), Ref)
-                    and _field_repr(ea, f, a) == _field_repr(eb, f, b)
-                )
-            ]
+            filtered: list[str] = []
+            for f in fields:
+                val_a, val_b = getattr(ea, f), getattr(eb, f)
+                if isinstance(val_a, Ref) and _field_repr(ea, f, a) == _field_repr(eb, f, b):
+                    continue
+                if (
+                    isinstance(ea, OpaqueElement)
+                    and f == "raw"
+                    and _strip_raw_ids(val_a) == _strip_raw_ids(val_b)
+                ):
+                    continue
+                filtered.append(f)
+            fields = filtered
         if fields:
             details = ", ".join(
                 f"{f}: {_field_repr(ea, f, a)} -> {_field_repr(eb, f, b)}" for f in fields

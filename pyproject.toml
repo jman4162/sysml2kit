@@ -27,7 +27,7 @@ keywords = [
   "omg",
 ]
 classifiers = [
-  "Development Status :: 2 - Pre-Alpha",
+  "Development Status :: 3 - Alpha",
   "Intended Audience :: Science/Research",
   "Intended Audience :: Developers",
   "Operating System :: OS Independent",
@@ -35,6 +35,7 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Scientific/Engineering",
   "Topic :: Software Development :: Libraries",
   "Typing :: Typed",
@@ -49,10 +50,10 @@ dependencies = [
 [project.optional-dependencies]
 # sysmlpy has a single maintainer; cap the minor version and bump deliberately
 # after checking the release notes.
-parse = ["sysmlpy>=0.36.3,<0.37"]
+parse = ["sysmlpy>=0.106.5,<0.107"]
 graph = ["networkx>=3.2"]
-# mcp 2.0.0 removed mcp.server.fastmcp; stay on 1.x until the surface is ported.
-mcp = ["mcp>=1.26,<2"]
+# Supports both MCP SDK 1.x (FastMCP) and 2.x (MCPServer).
+mcp = ["mcp>=1.26,<3"]
 # YAML verification-binding configs; JSON configs work without it.
 verify = ["pyyaml>=6.0"]
 
@@ -61,6 +62,7 @@ sysml2kit = "sysml2kit.cli:app"
 
 [project.urls]
 Homepage = "https://github.com/jman4162/sysml2kit"
+Documentation = "https://jman4162.github.io/sysml2kit/"
 Source = "https://github.com/jman4162/sysml2kit"
 Issues = "https://github.com/jman4162/sysml2kit/issues"
 Changelog = "https://github.com/jman4162/sysml2kit/blob/main/CHANGELOG.md"
@@ -74,8 +76,8 @@ test = [
   "respx>=0.22",
 ]
 lint = ["mypy>=1.15", "ruff>=0.16", "types-PyYAML>=6.0"]
-parse-test = ["sysmlpy>=0.36.3,<0.37"]
-mcp-test = ["mcp>=1.26,<2"]
+parse-test = ["sysmlpy>=0.106.5,<0.107"]
+mcp-test = ["mcp>=1.26,<3"]
 verify-test = ["pyyaml>=6.0"]
 docs = ["mkdocs-material>=9.5", "mkdocstrings[python]>=0.27"]
 dev = [
@@ -164,13 +166,16 @@ disallow_untyped_defs = false
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests", "src/sysml2kit"]
-addopts = ["-ra", "--strict-markers", "--strict-config", "--doctest-modules"]
+addopts = [
+  "-ra",
+  "--strict-markers",
+  "--strict-config",
+  "--doctest-modules",
+  "--ignore-glob=src/sysml2kit/mcp/*",
+]
 xfail_strict = true
 filterwarnings = [
   "error",
-  # The mcp SDK's FastMCP settings model trips this pydantic-settings warning
-  # internally; not ours to fix.
-  "ignore::pydantic_settings.exceptions.IncompleteFieldDefinitionWarning",
 ]
 markers = [
   "parse: requires the sysmlpy parse extra",

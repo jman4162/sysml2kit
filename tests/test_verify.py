@@ -320,6 +320,7 @@ def test_cheapest_policy_runs_one_rung():
 
 
 def test_apply_results_uses_highest_fidelity():
+    """Highest-fidelity rung wins by ladder rank even when the cheap rung is slower."""
     model = bound_model()
     analysis = model.find(name="RangeAnalysis")[0]
     for el in list(model.owned_by(model.find(name="Vehicle")[0])):
@@ -338,19 +339,238 @@ def test_apply_results_uses_highest_fidelity():
         name="verificationBinding",
     )
     registry = EngineRegistry()
-    registry.register("cheap", lambda p: {"range_km": 401.0})
 
-    def slow(p):
+    def slow_cheap(p):
         import time
 
-        time.sleep(0.01)
-        return {"range_km": 405.0}
+        time.sleep(0.01)  # intentionally slower than costly rung
+        return {"range_km": 401.0}
 
-    registry.register("costly", slow)
+    registry.register("cheap", slow_cheap)
+    registry.register("costly", lambda p: {"range_km": 405.0})
     run = run_verification(model, registry=registry, policy="all", timestamp="T")
     apply_results(model, run)
     written = next(
         el for el in model.owned_by(analysis) if getattr(el, "declared_name", "") == "range_km"
     )
-    assert written.value.value == 405.0  # the higher-cost rung's number
+    assert written.value.value == 405.0  # higher ladder rung wins regardless of runtime jitter
     assert "fidelity=pattern" in written.value.source
+
+
+def test_passed_uses_authoritative_highest_fidelity_verdict():
+    model = bound_model(threshold=400.0)
+    analysis = model.find(name="RangeAnalysis")[0]
+    for el in list(model.owned_by(model.find(name="Vehicle")[0])):
+        if getattr(el, "declared_name", None) == "verificationBinding":
+            model.remove(el)
+    builder.metadata(
+        model,
+        analysis,
+        {"engine": "cheap", "fidelity": "analytic", "costSeconds": 0.001},
+        name="verificationBinding",
+    )
+    builder.metadata(
+        model,
+        analysis,
+        {"engine": "costly", "fidelity": "fullwave", "costSeconds": 1.0},
+        name="verificationBinding",
+    )
+    registry = EngineRegistry()
+    registry.register("cheap", lambda p: {"range_km": 399.0})  # cheap rung fails slightly
+    registry.register("costly", lambda p: {"range_km": 405.0})  # authoritative rung passes
+    run = run_verification(model, registry=registry, policy="escalate", budget_s=10.0)
+    assert run.passed is True
+    assert run.authoritative_verdicts["REQ-001"].fidelity == "fullwave"
+
+
+def test_escalate_zero_threshold_and_three_rungs():
+    model = bound_model(threshold=0.0, op=">=")
+    analysis = model.find(name="RangeAnalysis")[0]
+    for el in list(model.owned_by(model.find(name="Vehicle")[0])):
+        if getattr(el, "declared_name", None) == "verificationBinding":
+            model.remove(el)
+    for idx, (eng, fid, cost) in enumerate(
+        [("r1", "coarse", 0.001), ("r2", "mid", 0.01), ("r3", "fine", 0.1)]
+    ):
+        builder.metadata(
+            model,
+            analysis,
+            {"engine": eng, "fidelity": fid, "costSeconds": cost},
+            name=f"bind_{idx}",
+        )
+    # Give them a shared metadata def so all 3 are recognized bindings.
+    bdef = builder.metadata_def(model, "verificationBinding", owner=model.find(name="Vehicle")[0])
+    for m in model.iter_elements(kind=MetadataUsage):
+        m.definition = m.definition or None
+        if (m.declared_name or "").startswith("bind_"):
+            from sysml2kit.model import Ref
+
+            m.definition = Ref.to(bdef)
+    calls = []
+    registry = EngineRegistry()
+    registry.register("r1", lambda p: calls.append("r1") or {"range_km": -0.2})
+    registry.register("r2", lambda p: calls.append("r2") or {"range_km": 0.05})
+    registry.register("r3", lambda p: calls.append("r3") or {"range_km": 0.5})
+    run = run_verification(model, registry=registry, policy="escalate", budget_s=5.0)
+    assert calls == ["r1", "r2", "r3"]
+    assert run.passed is True
+
+
+def test_unit_aware_verification_and_mismatch():
+    model = bound_model(threshold=400.0, op=">=")  # unit = "km"
+    # Metric returned in meters converts to 420.0 km -> PASS
+    run_ok = run_verification(
+        model, registry=registry_with({"range_km": {"value": 420_000.0, "unit": "m"}})
+    )
+    assert run_ok.passed is True
+    assert run_ok.requirements[0].actual == pytest.approx(420.0)
+    assert run_ok.requirements[0].margin == pytest.approx(20.0)
+
+    # Incompatible unit ("kg" vs "km") -> unknown with diagnostic note
+    run_bad = run_verification(
+        model, registry=registry_with({"range_km": {"value": 420.0, "unit": "kg"}})
+    )
+    assert run_bad.passed is False
+    assert run_bad.requirements[0].status == "unknown"
+    assert run_bad.requirements[0].note is not None
+    assert "unit mismatch" in run_bad.requirements[0].note
+
+
+def test_model_ref_parameter_binding_with_unit_conversion(tmp_path):
+    model = bound_model()
+    battery = model.find(name="battery")[0]
+    builder.attr(model, "capacity", 75.0, owner=battery, unit="kWh")
+    binding_meta = next(
+        el
+        for el in model.iter_elements(kind=MetadataUsage)
+        if el.declared_name == "verificationBinding"
+    )
+    binding_meta.values["modelRef.battery.capacity_wh"] = "Vehicle::battery::capacity [Wh]"
+    captured = {}
+
+    def spy(payload):
+        captured.update(payload)
+        return {"range_km": 420.0}
+
+    registry = EngineRegistry()
+    registry.register("fake", spy)
+    run = run_verification(model, registry=registry, model_path=tmp_path / "m.json")
+    assert run.passed is True
+    assert captured["battery"]["capacity_wh"] == pytest.approx(75_000.0)
+
+
+def test_timeout_and_cache_and_reporters():
+    from sysml2kit.verify import to_csv, to_junit_xml, to_markdown
+
+    model = bound_model()
+
+    def hangs(payload):
+        import time
+
+        time.sleep(0.5)
+        return {"range_km": 420.0}
+
+    reg_hang = EngineRegistry()
+    reg_hang.register("fake", hangs)
+    timed_out = run_verification(model, registry=reg_hang, timeout_s=0.05)
+    assert not timed_out.passed
+    assert "TimeoutError" in (timed_out.analyses[0].error or "")
+
+    calls = 0
+
+    def counted(payload):
+        nonlocal calls
+        calls += 1
+        return {"range_km": 420.0}
+
+    reg_fast = EngineRegistry()
+    reg_fast.register("fake", counted)
+    cache: dict[str, dict] = {}
+    r1 = run_verification(model, registry=reg_fast, cache=cache)
+    r2 = run_verification(model, registry=reg_fast, cache=cache)
+    assert calls == 1
+    assert r1.analyses[0].cached is False
+    assert r2.analyses[0].cached is True
+
+    assert "<testsuite" in to_junit_xml(r1)
+    assert "## Verification Report (PASS)" in to_markdown(r1)
+    assert "requirement_id,metric_key" in to_csv(r1)
+
+    # Error + failure + skipped (should) + escalated_from rendering paths.
+    xml_err = to_junit_xml(timed_out)
+    assert "<error " in xml_err
+    assert "TimeoutError" in xml_err
+    md_err = to_markdown(timed_out)
+    assert "### Analysis Errors" in md_err
+    assert "## Verification Report (FAIL)" in md_err
+
+    from sysml2kit.verify.runner import RequirementVerdict, VerificationRun
+
+    mixed = VerificationRun(
+        policy="escalate",
+        budget_s=5.0,
+        timestamp="2026-01-01T00:00:00Z",
+        seconds_by_fidelity={"coarse": 0.1, "fine": 0.4},
+        requirements=[
+            RequirementVerdict(
+                requirement_id="R-MUST",
+                metric_key="m1",
+                analysis="a",
+                engine="e",
+                fidelity="fine",
+                escalated_from="coarse",
+                op=">=",
+                threshold=10.0,
+                units="dB",
+                actual=8.0,
+                margin=-2.0,
+                severity="must",
+                status="fail",
+                note="below floor",
+            ),
+            RequirementVerdict(
+                requirement_id="R-SHOULD",
+                metric_key="m2",
+                analysis="a",
+                engine="e",
+                fidelity="coarse",
+                op="<=",
+                threshold=1.0,
+                actual=2.0,
+                margin=-1.0,
+                severity="should",
+                status="fail",
+            ),
+        ],
+    )
+    mixed_xml = to_junit_xml(mixed)
+    assert "<failure " in mixed_xml
+    assert "below floor" in mixed_xml
+    assert "<skipped " in mixed_xml
+    mixed_md = to_markdown(mixed)
+    assert "fine (from coarse)" in mixed_md
+    assert "2026-01-01T00:00:00Z" in mixed_md
+
+
+def test_boolean_and_negative_cost_seconds_rejected():
+    model = bound_model(overrides={"costSeconds": True})
+    with pytest.raises(BindingError, match="costSeconds"):
+        extract_bindings(model)
+
+    model_neg = bound_model(overrides={"costSeconds": -1.0})
+    with pytest.raises(BindingError, match="costSeconds"):
+        extract_bindings(model_neg)
+
+
+def test_verification_case_usage_binding():
+    model = Model()
+    pkg = builder.pkg(model, "V")
+    req = builder.req(model, "R1", "Req", owner=pkg)
+    builder.attr(model, "metricKey", "m", owner=req)
+    builder.attr(model, "threshold", 1.0, owner=req)
+    builder.attr(model, "op", ">=", owner=req)
+    ver = builder.verification(model, "BenchTest", owner=pkg)
+    builder.verify(model, source=ver, target=req, owner=pkg)
+    builder.metadata(model, ver, {"engine": "fake"}, name="verificationBinding")
+    run = run_verification(model, registry=registry_with({"m": 2.0}))
+    assert run.passed is True

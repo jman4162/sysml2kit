@@ -19,13 +19,22 @@ from sysml2kit.model.base import Element, OpaqueElement, Ref
 from sysml2kit.model.container import Model
 from sysml2kit.model.values import AttributeValue
 
-from .typemap import TYPE_TO_CLASS
+from .typemap import OWNING_MEMBERSHIP_TYPE, TYPE_TO_CLASS
 
 logger = logging.getLogger(__name__)
 
 
 class InterchangeError(ValueError):
     """A record could not be turned into an element."""
+
+
+def _parse_uuid(value: Any, *, context: str) -> UUID:
+    if not isinstance(value, str):
+        raise InterchangeError(f"{context}: expected UUID string, got {type(value).__name__}")
+    try:
+        return UUID(value)
+    except ValueError as exc:
+        raise InterchangeError(f"{context}: invalid UUID {value!r}") from exc
 
 
 def _snake(name: str) -> str:
@@ -41,7 +50,7 @@ def _snake(name: str) -> str:
 
 def _decode(field_type: Any, value: Any) -> Any:
     if isinstance(value, dict) and set(value) == {"@id"}:
-        return Ref(target=UUID(value["@id"]))
+        return Ref(target=_parse_uuid(value["@id"], context="reference"))
     if isinstance(value, dict) and field_type is AttributeValue:
         return AttributeValue(**value)
     if (
@@ -52,7 +61,7 @@ def _decode(field_type: Any, value: Any) -> Any:
     ):
         # Servers speaking the full abstract syntax send relationship
         # endpoints as single-element lists; the profile keeps a single Ref.
-        return Ref(target=UUID(value[0]["@id"]))
+        return Ref(target=_parse_uuid(value[0]["@id"], context="reference"))
     if isinstance(value, list):
         return [_decode(None, item) for item in value]
     return value
@@ -60,16 +69,27 @@ def _decode(field_type: Any, value: Any) -> Any:
 
 def record_to_element(record: dict[str, Any]) -> Element:
     """Deserialize one interchange record to an element."""
+    if not isinstance(record, dict):
+        raise InterchangeError(f"interchange record must be a mapping, got {type(record).__name__}")
     type_name = record.get("@type")
     if not isinstance(type_name, str):
         raise InterchangeError(f"record without a string @type: {record.get('@id', '?')}")
     eid = record.get("@id")
     if not isinstance(eid, str):
         raise InterchangeError(f"record without a string @id (type {type_name})")
+    parsed_id = _parse_uuid(eid, context=f"{type_name} @id")
     cls = TYPE_TO_CLASS.get(type_name)
     if cls is None:
-        return OpaqueElement(element_id=UUID(eid), type_name=type_name, raw=dict(record))
-    kwargs: dict[str, Any] = {"element_id": UUID(eid)}
+        raw_name = record.get("declaredName")
+        raw_short = record.get("declaredShortName")
+        return OpaqueElement(
+            element_id=parsed_id,
+            declared_name=raw_name if isinstance(raw_name, str) else None,
+            declared_short_name=raw_short if isinstance(raw_short, str) else None,
+            type_name=type_name,
+            raw=dict(record),
+        )
+    kwargs: dict[str, Any] = {"element_id": parsed_id}
     fields = cls.model_fields
     for key, value in record.items():
         if key in {"@id", "@type", "owningRelatedElement"}:
@@ -101,7 +121,7 @@ def record_to_element(record: dict[str, Any]) -> Element:
         # server strips relationship endpoints): keep it opaquely rather than
         # fail the whole read, matching the passthrough guarantee.
         logger.warning("%s record %s does not fit the profile shape; kept opaque", type_name, eid)
-        return OpaqueElement(element_id=UUID(eid), type_name=type_name, raw=dict(record))
+        return OpaqueElement(element_id=parsed_id, type_name=type_name, raw=dict(record))
 
 
 def _membership_ref(record: dict[str, Any], *keys: str) -> UUID | None:
@@ -111,18 +131,41 @@ def _membership_ref(record: dict[str, Any], *keys: str) -> UUID | None:
         if isinstance(value, list) and len(value) == 1:
             value = value[0]
         if isinstance(value, dict) and isinstance(value.get("@id"), str):
-            return UUID(value["@id"])
+            return _parse_uuid(value["@id"], context=f"{OWNING_MEMBERSHIP_TYPE}.{key}")
     return None
+
+
+def _check_ownership_cycles(owners: dict[UUID, UUID]) -> None:
+    visited: set[UUID] = set()
+    for start in owners:
+        if start in visited:
+            continue
+        path: set[UUID] = set()
+        current: UUID | None = start
+        while current is not None and current in owners:
+            if current in path:
+                raise InterchangeError(f"ownership cycle detected involving element {current}")
+            if current in visited:
+                break
+            path.add(current)
+            visited.add(current)
+            current = owners[current]
 
 
 def model_from_json(data: list[dict[str, Any]] | str | Path) -> Model:
     """Build a Model from a record list, a JSON string, or a file path."""
     if isinstance(data, Path):
-        records = json.loads(data.read_text())
+        try:
+            records = json.loads(data.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise InterchangeError(f"invalid JSON in {data}: {exc}") from exc
     elif isinstance(data, str):
-        # JSON text starts with a bracket after whitespace; anything else is a path.
-        text = data if data.lstrip().startswith("[") else Path(data).read_text()
-        records = json.loads(text)
+        stripped = data.lstrip()
+        text = data if stripped.startswith(("[", "{")) else Path(data).read_text(encoding="utf-8")
+        try:
+            records = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise InterchangeError(f"invalid interchange JSON: {exc}") from exc
     else:
         records = data
     if not isinstance(records, list):
@@ -131,7 +174,11 @@ def model_from_json(data: list[dict[str, Any]] | str | Path) -> Model:
     model = Model()
     owners: dict[UUID, UUID] = {}
     for record in records:
-        if record.get("@type") == "OwningMembership":
+        if not isinstance(record, dict):
+            raise InterchangeError(
+                f"interchange record must be a JSON object, got {type(record).__name__}"
+            )
+        if record.get("@type") == OWNING_MEMBERSHIP_TYPE:
             # Servers speaking the full abstract syntax carry ownership as
             # OwningMembership records; fold them into the owner map instead
             # of keeping them as elements.
@@ -141,18 +188,27 @@ def model_from_json(data: list[dict[str, Any]] | str | Path) -> Model:
                 owners[member] = owner
             else:
                 logger.warning(
-                    "OwningMembership %s without resolvable ends; dropped", record.get("@id")
+                    "%s %s without resolvable ends; dropped",
+                    OWNING_MEMBERSHIP_TYPE,
+                    record.get("@id"),
                 )
             continue
         element = record_to_element(record)
+        if element.element_id in model.elements:
+            raise InterchangeError(f"duplicate element @id {element.element_id}")
         model.elements[element.element_id] = element
         owning = record.get("owningRelatedElement")
         if isinstance(owning, dict) and "@id" in owning:
-            owners[element.element_id] = UUID(owning["@id"])
+            owners[element.element_id] = _parse_uuid(
+                owning["@id"], context=f"{element.element_id}.owningRelatedElement"
+            )
 
-    for eid, oid in owners.items():
-        if oid in model.elements:
-            model.owner[eid] = oid
-            model.owned.setdefault(oid, []).append(eid)
+    active_owners = {
+        eid: oid for eid, oid in owners.items() if eid in model.elements and oid in model.elements
+    }
+    _check_ownership_cycles(active_owners)
+    for eid, oid in active_owners.items():
+        model.owner[eid] = oid
+        model.owned.setdefault(oid, []).append(eid)
     model.roots = [eid for eid in model.elements if eid not in model.owner]
     return model

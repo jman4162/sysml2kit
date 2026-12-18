@@ -9,11 +9,15 @@ Model text never names importable code paths.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Mapping
 from importlib import metadata
 from typing import Any, Self
 
-Engine = Callable[[dict[str, Any]], Mapping[str, float | int | str | bool | None]]
+logger = logging.getLogger(__name__)
+
+MetricValue = float | int | str | bool | None | dict[str, Any] | tuple[float | int, str]
+Engine = Callable[[dict[str, Any]], Mapping[str, MetricValue]]
 
 ENTRY_POINT_GROUP = "sysml2kit.engines"
 
@@ -44,6 +48,11 @@ class EngineRegistry:
         """
         registry = cls()
         for entry_point in metadata.entry_points(group=ENTRY_POINT_GROUP):
+            if entry_point.name in registry._pending:
+                logger.warning(
+                    "duplicate engine entry point %r; later distribution overrides earlier",
+                    entry_point.name,
+                )
             registry._pending[entry_point.name] = entry_point
             dist = getattr(entry_point, "dist", None)
             registry._dists[entry_point.name] = dist.name if dist is not None else None

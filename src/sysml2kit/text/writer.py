@@ -11,7 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import UUID
 
-from sysml2kit.model.analysis import AnalysisCaseUsage
+from sysml2kit.model.analysis import AnalysisCaseUsage, VerificationCaseUsage
 from sysml2kit.model.base import Element, OpaqueElement, Ref, Relationship
 from sysml2kit.model.container import Model
 from sysml2kit.model.metadata import MetadataUsage
@@ -42,6 +42,14 @@ _DEPENDENCY_PREFIX: dict[type[Element], str] = {
     DeriveRelationship: "derive_",
 }
 
+_TYPED_USAGES = (
+    PartUsage,
+    PortUsage,
+    RequirementUsage,
+    AnalysisCaseUsage,
+    VerificationCaseUsage,
+)
+
 
 def _dependency_names(model: Model) -> dict[UUID, str]:
     """Deterministic verify_N/derive_N names, in ownership order."""
@@ -57,9 +65,12 @@ def _dependency_names(model: Model) -> dict[UUID, str]:
 
 def write_model(model: Model) -> str:
     """Render every root element; one blank line between roots."""
+    if not model.roots:
+        return ""
     names = _dependency_names(model)
     chunks = [_render(model, model.elements[root], 0, names) for root in model.roots]
-    return "\n".join(chunk for chunk in chunks if chunk) + "\n"
+    rendered = "\n".join(chunk for chunk in chunks if chunk)
+    return (rendered + "\n") if rendered else ""
 
 
 def write_package(model: Model, package: Element | UUID) -> str:
@@ -69,33 +80,66 @@ def write_package(model: Model, package: Element | UUID) -> str:
 
 
 def write_file(model: Model, path: str | Path) -> None:
-    """Write the rendered model to a ``.sysml`` file."""
-    Path(path).write_text(write_model(model))
+    """Write the rendered model to a ``.sysml`` file (UTF-8)."""
+    Path(path).write_text(write_model(model), encoding="utf-8")
+
+
+def _resolve_or_error(model: Model, ref: Ref) -> Element:
+    try:
+        return model.resolve(ref)
+    except KeyError as exc:
+        raise ValueError(f"dangling reference to missing element {ref.target}") from exc
+
+
+def _root_id(model: Model, eid: UUID) -> UUID:
+    current = eid
+    while current in model.owner:
+        current = model.owner[current]
+    return current
 
 
 def _name_of(model: Model, ref: Ref) -> str:
-    element = model.resolve(ref)
+    element = _resolve_or_error(model, ref)
     return escape_name(element.declared_name or element.declared_short_name or "unnamed")
+
+
+def _type_ref_text(model: Model, element: Element, ref: Ref) -> str:
+    """Format a definition reference, qualifying cross-package targets."""
+    target = _resolve_or_error(model, ref)
+    if _root_id(model, element.element_id) == _root_id(model, target.element_id):
+        return _name_of(model, ref)
+    parts: list[str] = []
+    current: UUID | None = target.element_id
+    while current is not None:
+        el = model.elements[current]
+        parts.append(escape_name(el.declared_name or el.declared_short_name or "unnamed"))
+        current = model.owner.get(current)
+    return "::".join(reversed(parts))
 
 
 def _relative_path(model: Model, scope: UUID | None, ref: Ref) -> str:
     """Dotted name path from the scope element down to the target, if nested."""
-    element = model.resolve(ref)
-    parts = [element.declared_name or "unnamed"]
+    element = _resolve_or_error(model, ref)
+    parts = [element.declared_name or element.declared_short_name or "unnamed"]
     current = model.owner.get(element.element_id)
     while current is not None and current != scope:
         owner = model.elements[current]
-        parts.append(owner.declared_name or "unnamed")
+        parts.append(owner.declared_name or owner.declared_short_name or "unnamed")
         current = model.owner.get(current)
     if current != scope:
         return escape_name(parts[0])
     return ".".join(escape_name(p) for p in reversed(parts))
 
 
+def _sanitize_comment(text: str) -> str:
+    """Prevent ``*/`` inside doc strings from breaking out of block comments."""
+    return text.replace("*/", "* /")
+
+
 def _doc_block(element: Element, indent: str) -> list[str]:
     if not element.doc:
         return []
-    return [f"{indent}doc /* {element.doc} */"]
+    return [f"{indent}doc /* {_sanitize_comment(element.doc)} */"]
 
 
 def _header(element: Element) -> str:
@@ -123,19 +167,17 @@ def _render(model: Model, element: Element, depth: int, dep_names: dict[UUID, st
         name = dep_names[element.element_id]
         return f"{indent}dependency {name} from {source} to {target};"
     if isinstance(element, ConnectionUsage):
-        return _render_connection(model, element, indent)
+        return _render_connection(model, element, depth, dep_names)
     if isinstance(element, AttributeUsage):
-        return _render_attribute(model, element, indent)
+        return _render_attribute(model, element, depth, dep_names)
     if isinstance(element, MetadataUsage):
         return _render_metadata(model, element, indent)
 
     header = indent + _header(element)
-    if isinstance(element, PartUsage | PortUsage | AnalysisCaseUsage) and element.definition:
-        header += f" : {_name_of(model, element.definition)}"
+    if isinstance(element, _TYPED_USAGES) and element.definition:
+        header += f" : {_type_ref_text(model, element, element.definition)}"
     if isinstance(element, PartUsage) and element.multiplicity:
         header += f" {element.multiplicity}"
-    if isinstance(element, Package) and element.imports:
-        pass  # imports render inside the body below
 
     body: list[str] = []
     inner = _INDENT * (depth + 1)
@@ -146,16 +188,16 @@ def _render(model: Model, element: Element, depth: int, dep_names: dict[UUID, st
     body.extend(_doc_block(element, inner))
     if isinstance(element, RequirementUsage):
         if element.text:
-            body.append(f"{inner}doc /* {element.text} */")
+            body.append(f"{inner}doc /* {_sanitize_comment(element.text)} */")
         if element.subject:
             body.append(f"{inner}subject {_name_of(model, element.subject)};")
-    if isinstance(element, AnalysisCaseUsage):
+    if isinstance(element, AnalysisCaseUsage | VerificationCaseUsage):
         if element.subject:
             body.append(f"{inner}subject {_name_of(model, element.subject)};")
         if element.objective:
-            body.append(f"{inner}objective {{ doc /* {element.objective} */ }}")
+            body.append(f"{inner}objective {{ doc /* {_sanitize_comment(element.objective)} */ }}")
     if isinstance(element, ConstraintUsage) and element.expression:
-        body.append(f"{inner}{{ {element.expression} }}")
+        body.append(f"{inner}{element.expression}")
 
     body.extend(_render(model, child, depth + 1, dep_names) for child in model.owned_by(element))
 
@@ -164,30 +206,56 @@ def _render(model: Model, element: Element, depth: int, dep_names: dict[UUID, st
     return header + " {\n" + "\n".join(body) + f"\n{indent}}}"
 
 
-def _render_connection(model: Model, element: ConnectionUsage, indent: str) -> str:
+def _render_connection(
+    model: Model, element: ConnectionUsage, depth: int, dep_names: dict[UUID, str]
+) -> str:
+    indent = _INDENT * depth
     scope = model.owner.get(element.element_id)
     label = f" {escape_name(element.declared_name)}" if element.declared_name else ""
+    typing = (
+        f" : {_type_ref_text(model, element, element.definition)}" if element.definition else ""
+    )
     if element.source is None or element.target is None:
-        return f"{indent}connection{label};"
-    src = _relative_path(model, scope, element.source)
-    tgt = _relative_path(model, scope, element.target)
-    return f"{indent}connection{label} connect {src} to {tgt};"
+        header = f"{indent}connection{label}{typing}"
+    else:
+        src = _relative_path(model, scope, element.source)
+        tgt = _relative_path(model, scope, element.target)
+        header = f"{indent}connection{label}{typing} connect {src} to {tgt}"
+    inner = _INDENT * (depth + 1)
+    body = _doc_block(element, inner)
+    body.extend(_render(model, child, depth + 1, dep_names) for child in model.owned_by(element))
+    if not body:
+        return header + ";"
+    return header + " {\n" + "\n".join(body) + f"\n{indent}}}"
 
 
-def _render_attribute(model: Model, element: AttributeUsage, indent: str) -> str:
-    header = indent + "attribute " + escape_name(element.declared_name or "unnamed")
+def _render_attribute(
+    model: Model, element: AttributeUsage, depth: int, dep_names: dict[UUID, str]
+) -> str:
+    indent = _INDENT * depth
+    parts = ["attribute"]
+    if element.declared_short_name:
+        parts.append(f"<{escape_name(element.declared_short_name)}>")
+    parts.append(escape_name(element.declared_name or "unnamed"))
+    header = indent + " ".join(parts)
     if element.definition:
-        header += f" : {_name_of(model, element.definition)}"
-    if element.value is not None:
+        header += f" : {_type_ref_text(model, element, element.definition)}"
+    if element.value is not None and element.value.value is not None:
         header += f" = {element.value.render()}"
-    return header + ";"
+    inner = _INDENT * (depth + 1)
+    body = _doc_block(element, inner)
+    body.extend(_render(model, child, depth + 1, dep_names) for child in model.owned_by(element))
+    if not body:
+        return header + ";"
+    return header + " {\n" + "\n".join(body) + f"\n{indent}}}"
 
 
 def _render_metadata(model: Model, element: MetadataUsage, indent: str) -> str:
-    about = f" about {_name_of(model, element.annotated)}" if element.annotated else ""
+    scope = model.owner.get(element.element_id)
+    about = f" about {_relative_path(model, scope, element.annotated)}" if element.annotated else ""
     name = f" {escape_name(element.declared_name)}" if element.declared_name else ""
     if element.definition is not None:
-        name += f" : {_name_of(model, element.definition)}"
+        name += f" : {_type_ref_text(model, element, element.definition)}"
     if not element.values:
         return f"{indent}metadata{name}{about};"
     inner = indent + _INDENT
@@ -200,5 +268,12 @@ def _metadata_value(value: str | float | bool) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, str):
-        return '"' + value.replace('"', '\\"') + '"'
+        escaped = (
+            value.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
+        )
+        return f'"{escaped}"'
     return str(value)

@@ -59,3 +59,32 @@ def test_render_markers(vehicle: Model):
     builder.part(other, "charger", owner=pkg)
     out = render_diff(diff_models(vehicle, other))
     assert out.startswith("+ Vehicle::charger")
+
+
+def test_by_name_preserves_duplicate_names_and_ignores_opaque_id_regen():
+    from sysml2kit.model import OpaqueElement
+
+    a = Model()
+    pa = builder.pkg(a, "P")
+    builder.part(a, "dup", owner=pa)
+    builder.part(a, "dup", owner=pa)
+
+    b = Model()
+    pb = builder.pkg(b, "P")
+    builder.part(b, "dup", owner=pb)
+    entries = diff_models(a, b, by_name=True)
+    assert any(e.kind == "removed" and e.qualified_name == "P::dup" for e in entries)
+
+    oa = Model()
+    p1 = builder.pkg(oa, "P")
+    e1 = OpaqueElement(
+        declared_name="s", type_name="StateUsage", raw={"@id": "1", "@type": "StateUsage"}
+    )
+    oa.add(e1, owner=p1)
+    ob = Model()
+    p2 = builder.pkg(ob, "P")
+    e2 = OpaqueElement(
+        declared_name="s", type_name="StateUsage", raw={"@id": "2", "@type": "StateUsage"}
+    )
+    ob.add(e2, owner=p2)
+    assert diff_models(oa, ob, by_name=True) == []

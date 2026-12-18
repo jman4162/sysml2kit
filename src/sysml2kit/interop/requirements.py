@@ -12,14 +12,18 @@ in the consuming packages, not here.
 
 from __future__ import annotations
 
+import logging
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from sysml2kit.model.base import Element
 from sysml2kit.model.container import Model
 from sysml2kit.model.requirements import RequirementUsage
 from sysml2kit.model.structure import AttributeUsage
 from sysml2kit.query import satisfied_by, verified_by
+
+logger = logging.getLogger(__name__)
 
 Op = Literal[">=", "<=", "==", ">", "<"]
 Severity = Literal["must", "should", "nice"]
@@ -38,14 +42,24 @@ class RequirementSpec(BaseModel):
     units: str | None = None
     severity: Severity = "must"
     source_element_id: str
-    satisfied_by: list[str] = []
-    verified_by: list[str] = []
+    satisfied_by: list[str] = Field(default_factory=list)
+    verified_by: list[str] = Field(default_factory=list)
 
 
-def _owned_attribute(model: Model, req: RequirementUsage, name: str) -> AttributeUsage | None:
-    for child in model.owned_by(req):
+def _owned_attribute(model: Model, owner: Element, name: str) -> AttributeUsage | None:
+    for child in model.owned_by(owner):
         if isinstance(child, AttributeUsage) and child.declared_name == name:
             return child
+    return None
+
+
+def _resolve_req_attribute(model: Model, req: RequirementUsage, name: str) -> AttributeUsage | None:
+    """Look up an attribute on ``req``, falling back to its ``RequirementDefinition``."""
+    direct = _owned_attribute(model, req, name)
+    if direct is not None:
+        return direct
+    if req.definition is not None and req.definition.target in model.elements:
+        return _owned_attribute(model, model.resolve(req.definition), name)
     return None
 
 
@@ -62,12 +76,12 @@ def extract_requirements(model: Model) -> list[RequirementSpec]:
     specs: list[RequirementSpec] = []
     for req in model.iter_elements(kind=RequirementUsage):
         assert isinstance(req, RequirementUsage)
-        metric = _owned_attribute(model, req, "metricKey")
+        metric = _resolve_req_attribute(model, req, "metricKey")
         if metric is None or metric.value is None or not isinstance(metric.value.value, str):
             continue
-        threshold = _owned_attribute(model, req, "threshold")
-        op_attr = _owned_attribute(model, req, "op")
-        severity_attr = _owned_attribute(model, req, "severity")
+        threshold = _resolve_req_attribute(model, req, "threshold")
+        op_attr = _resolve_req_attribute(model, req, "op")
+        severity_attr = _resolve_req_attribute(model, req, "severity")
 
         op: Op | None = None
         value: float | None = None
@@ -77,6 +91,7 @@ def extract_requirements(model: Model) -> list[RequirementSpec]:
         if (
             threshold is not None
             and threshold.value is not None
+            and not isinstance(threshold.value.value, bool)
             and isinstance(threshold.value.value, int | float)
             and op_attr is not None
             and op_attr.value is not None
@@ -93,6 +108,12 @@ def extract_requirements(model: Model) -> list[RequirementSpec]:
             raw = severity_attr.value.value
             if raw in ("must", "should", "nice"):
                 severity = raw  # type: ignore[assignment]
+            else:
+                logger.warning(
+                    "requirement %s has unrecognized severity %r; defaulting to 'must'",
+                    req.label,
+                    raw,
+                )
 
         specs.append(
             RequirementSpec(

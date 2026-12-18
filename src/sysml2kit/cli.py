@@ -5,8 +5,12 @@
 ``parse`` extra (``pip install sysml2kit[parse]``).
 """
 
+from __future__ import annotations
+
+import json
+import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, NoReturn
 
 import typer
 
@@ -31,14 +35,34 @@ TokenOption = Annotated[
     typer.Option("--token", envvar="SYSML2KIT_API_TOKEN", help="Bearer token."),
 ]
 
+_LINE_COMMENT_RE = re.compile(r'(?:"(?:\\.|[^"])*"|\'(?:\\.|[^\'])*\')|(//[^\n]*)')
+_NON_DOC_BLOCK_COMMENT_RE = re.compile(
+    r'(?:"(?:\\.|[^"])*"|\'(?:\\.|[^\'])*\')|(?<!\bdoc\s)(/\*[\s\S]*?\*/)'
+)
 
-def _api_client(url: str, token: str | None) -> "SysMLApiClient":
+
+def _fail(message: str, *, code: int = 1) -> NoReturn:
+    typer.echo(f"error: {message}", err=True)
+    raise typer.Exit(code=code)
+
+
+def _require_url(url: str) -> str:
+    if not url:
+        raise typer.BadParameter("--url or SYSML2KIT_API_URL is required")
+    return url
+
+
+def _api_client(url: str, token: str | None) -> SysMLApiClient:
     from sysml2kit.api import SysMLApiClient
 
-    return SysMLApiClient(url, token=token)
+    try:
+        return SysMLApiClient(_require_url(url), token=token)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
-def _resolve_project(client: "SysMLApiClient", name_or_id: str) -> "Project":
+def _find_project(client: SysMLApiClient, name_or_id: str) -> Project | None:
+    """Return the matching project, None when absent, or raise on ambiguous name."""
     projects = client.list_projects()
     exact = [p for p in projects if p.id == name_or_id]
     if exact:
@@ -47,16 +71,28 @@ def _resolve_project(client: "SysMLApiClient", name_or_id: str) -> "Project":
     if len(named) == 1:
         return named[0]
     if not named:
-        raise typer.BadParameter(f"no project named {name_or_id!r}")
+        return None
     raise typer.BadParameter(f"project name {name_or_id!r} is ambiguous; use the id")
+
+
+def _resolve_project(client: SysMLApiClient, name_or_id: str) -> Project:
+    found = _find_project(client, name_or_id)
+    if found is None:
+        raise typer.BadParameter(f"no project named {name_or_id!r}")
+    return found
 
 
 @api_app.command("projects")
 def api_projects(url: UrlOption, token: TokenOption = None) -> None:
     """List projects on the server."""
-    with _api_client(url, token) as client:
-        for project in client.list_projects():
-            typer.echo(f"{project.id}  {project.name or ''}")
+    from sysml2kit.api import ApiError
+
+    try:
+        with _api_client(url, token) as client:
+            for project in client.list_projects():
+                typer.echo(f"{project.id}  {project.name or ''}")
+    except ApiError as exc:
+        _fail(str(exc))
 
 
 @api_app.command("branches")
@@ -66,11 +102,16 @@ def api_branches(
     token: TokenOption = None,
 ) -> None:
     """List a project's branches."""
-    with _api_client(url, token) as client:
-        resolved = _resolve_project(client, project)
-        for branch in client.list_branches(resolved.id):
-            head = branch.head or "-"
-            typer.echo(f"{branch.id}  {branch.name or ''}  head={head}")
+    from sysml2kit.api import ApiError
+
+    try:
+        with _api_client(url, token) as client:
+            resolved = _resolve_project(client, project)
+            for branch in client.list_branches(resolved.id):
+                head = branch.head or "-"
+                typer.echo(f"{branch.id}  {branch.name or ''}  head={head}")
+    except ApiError as exc:
+        _fail(str(exc))
 
 
 @api_app.command("commits")
@@ -80,32 +121,41 @@ def api_commits(
     token: TokenOption = None,
 ) -> None:
     """List a project's commits, oldest first."""
-    with _api_client(url, token) as client:
-        resolved = _resolve_project(client, project)
-        for commit in client.list_commits(resolved.id):
-            created = commit.created or ""
-            description = commit.description or ""
-            typer.echo(f"{commit.id}  {created}  {description}")
+    from sysml2kit.api import ApiError
+
+    try:
+        with _api_client(url, token) as client:
+            resolved = _resolve_project(client, project)
+            for commit in client.list_commits(resolved.id):
+                created = commit.created or ""
+                description = commit.description or ""
+                typer.echo(f"{commit.id}  {created}  {description}")
+    except ApiError as exc:
+        _fail(str(exc))
 
 
 @api_app.command("pull")
 def api_pull(
     project: Annotated[str, typer.Argument(help="Project id or unique name.")],
-    commit: Annotated[str | None, typer.Argument(help="Commit id (default: newest).")] = None,
+    commit: Annotated[str | None, typer.Argument(help="Commit id (default: head).")] = None,
+    branch: Annotated[str | None, typer.Option("--branch", help="Branch name or id.")] = None,
     output: Annotated[Path, typer.Option("--output", "-o")] = Path("model.json"),
     url: UrlOption = "",
     token: TokenOption = None,
 ) -> None:
     """Download a commit's elements as interchange JSON."""
-    import json
-
+    from sysml2kit.api import ApiError
     from sysml2kit.interchange import model_to_json
 
-    with _api_client(url, token) as client:
-        resolved = _resolve_project(client, project)
-        commit_id = commit or client.head_commit(resolved.id).id
-        model = client.list_elements(resolved.id, commit_id)
-    output.write_text(json.dumps(model_to_json(model), indent=2) + "\n")
+    try:
+        with _api_client(url, token) as client:
+            resolved = _resolve_project(client, project)
+            selected_branch = branch or resolved.default_branch
+            commit_id = commit or client.head_commit(resolved.id, branch=selected_branch).id
+            model = client.list_elements(resolved.id, commit_id)
+    except ApiError as exc:
+        _fail(str(exc))
+    output.write_text(json.dumps(model_to_json(model), indent=2) + "\n", encoding="utf-8")
     typer.echo(f"wrote {output} ({len(model.elements)} elements from commit {commit_id})")
 
 
@@ -116,21 +166,26 @@ def api_push(
     create: Annotated[
         bool, typer.Option("--create", help="Create the project when the name is unknown.")
     ] = False,
+    branch: Annotated[str | None, typer.Option("--branch", help="Target branch id.")] = None,
     message: Annotated[str | None, typer.Option("--message", "-m")] = None,
     url: UrlOption = "",
     token: TokenOption = None,
 ) -> None:
     """Push a model file to the server as a new commit."""
+    from sysml2kit.api import ApiError
+
     model = _load(file)
-    with _api_client(url, token) as client:
-        try:
-            resolved = _resolve_project(client, project)
-        except typer.BadParameter:
-            if not create:
-                raise
-            resolved = client.create_project(project)
-            typer.echo(f"created project {resolved.id}")
-        commit = client.push_model(resolved.id, model, message=message)
+    try:
+        with _api_client(url, token) as client:
+            resolved = _find_project(client, project)
+            if resolved is None:
+                if not create:
+                    raise typer.BadParameter(f"no project named {project!r}")
+                resolved = client.create_project(project)
+                typer.echo(f"created project {resolved.id}")
+            commit = client.push_model(resolved.id, model, branch=branch, message=message)
+    except ApiError as exc:
+        _fail(str(exc))
     typer.echo(f"pushed {len(model.elements)} elements as commit {commit.id}")
 
 
@@ -139,24 +194,60 @@ def serve(
     transport: Annotated[
         str, typer.Option("--transport", help="Transport: stdio or http.")
     ] = "stdio",
+    workspace: Annotated[
+        Path | None,
+        typer.Option(
+            "--workspace",
+            envvar="SYSML2KIT_WORKSPACE",
+            help="Workspace root confining all MCP file access (default: cwd).",
+        ),
+    ] = None,
+    allow_outside_workspace: Annotated[
+        bool,
+        typer.Option(
+            "--allow-outside-workspace",
+            help="Opt-in: allow MCP tools to access absolute paths outside --workspace.",
+        ),
+    ] = False,
+    host: Annotated[
+        str, typer.Option("--host", help="Bind address for --transport http.")
+    ] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", help="Port for --transport http.")] = 8000,
 ) -> None:
     """Run the sysml2kit MCP server."""
     if transport not in ("stdio", "http"):
         raise typer.BadParameter("transport must be 'stdio' or 'http'")
     from sysml2kit.mcp.server import run_server
 
-    run_server(transport="streamable-http" if transport == "http" else "stdio")
+    try:
+        run_server(
+            transport="streamable-http" if transport == "http" else "stdio",
+            workspace=workspace,
+            allow_outside=allow_outside_workspace,
+            host=host,
+            port=port,
+        )
+    except ImportError as exc:
+        _fail(str(exc))
 
 
 def _load(path: Path) -> Model:
     if path.suffix == ".json":
-        from sysml2kit.interchange import model_from_json
+        from sysml2kit.interchange import InterchangeError, model_from_json
 
-        return model_from_json(path)
+        try:
+            return model_from_json(path)
+        except InterchangeError as exc:
+            _fail(str(exc))
     if path.suffix == ".sysml":
-        from sysml2kit.backends import get_backend
+        from sysml2kit.backends import ParseError, get_backend
 
-        return get_backend("sysmlpy").parse(path.read_text(), filename=str(path))
+        try:
+            return get_backend("sysmlpy").parse(
+                path.read_text(encoding="utf-8"), filename=str(path)
+            )
+        except (ImportError, ParseError) as exc:
+            _fail(str(exc))
     raise typer.BadParameter(f"unsupported file type: {path} (expected .json or .sysml)")
 
 
@@ -201,19 +292,59 @@ def show(
 @app.command()
 def validate(
     files: Annotated[list[Path], typer.Argument(exists=True, dir_okay=False)],
+    fmt: Annotated[
+        str, typer.Option("--format", help="Output format: text, json, or sarif.")
+    ] = "text",
+    ignore: Annotated[
+        list[str] | None,
+        typer.Option("--ignore", help="Validation rule id(s) to suppress (repeatable)."),
+    ] = None,
 ) -> None:
     """Validate model files; exits 1 if any error-severity issue is found."""
+    from sysml2kit.validation import to_sarif
     from sysml2kit.validation import validate as run_rules
 
+    if fmt not in ("text", "json", "sarif"):
+        raise typer.BadParameter("--format must be 'text', 'json', or 'sarif'")
+
     worst_is_error = False
+    all_json: list[dict[str, object]] = []
+    sarif_runs: list[dict[str, object]] = []
+
     for file in files:
-        issues = run_rules(_load(file))
-        if not issues:
-            typer.echo(f"{file}: ok")
-            continue
+        issues = run_rules(_load(file), ignore=ignore)
         for issue in issues:
-            typer.echo(f"{file}: {issue.severity} {issue.rule_id}: {issue.message}")
             worst_is_error = worst_is_error or issue.severity == "error"
+        if fmt == "text":
+            if not issues:
+                typer.echo(f"{file}: ok")
+                continue
+            for issue in issues:
+                typer.echo(f"{file}: {issue.severity} {issue.rule_id}: {issue.message}")
+        elif fmt == "json":
+            all_json.extend(
+                {
+                    "file": str(file),
+                    "severity": i.severity,
+                    "rule_id": i.rule_id,
+                    "element_id": str(i.element_id) if i.element_id else None,
+                    "message": i.message,
+                }
+                for i in issues
+            )
+        else:
+            sarif_runs.extend(to_sarif(issues, model_uri=str(file))["runs"])
+
+    if fmt == "json":
+        typer.echo(json.dumps(all_json, indent=2))
+    elif fmt == "sarif":
+        sarif_doc = {
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": sarif_runs,
+        }
+        typer.echo(json.dumps(sarif_doc, indent=2))
+
     if worst_is_error:
         raise typer.Exit(code=1)
 
@@ -260,8 +391,11 @@ def verify(
         typer.Option("--analysis", help="Only run these analyses (qualified names; repeatable)."),
     ] = None,
     report: Annotated[
-        Path | None, typer.Option("--report", help="Write the VerificationRun JSON here.")
+        Path | None, typer.Option("--report", help="Write the verification report here.")
     ] = None,
+    report_format: Annotated[
+        str, typer.Option("--format", help="Report format: json, junit, markdown, or csv.")
+    ] = "json",
     policy: Annotated[
         str,
         typer.Option("--policy", help="Rung selection: all, cheapest, or escalate."),
@@ -270,10 +404,21 @@ def verify(
         float | None,
         typer.Option("--budget-s", help="Wall-clock budget for the escalate policy (seconds)."),
     ] = None,
+    timeout_s: Annotated[
+        float | None,
+        typer.Option("--timeout-s", help="Per-rung engine timeout (seconds)."),
+    ] = None,
     fidelity: Annotated[
         list[str] | None,
         typer.Option("--fidelity", help="Only run these rung labels (repeatable)."),
     ] = None,
+    allow_empty: Annotated[
+        bool,
+        typer.Option(
+            "--allow-empty",
+            help="Exit 0 even when no verificationBinding metadata is found.",
+        ),
+    ] = False,
     write_back: Annotated[
         bool, typer.Option("--write-back", help="Record results into the model (needs -o).")
     ] = False,
@@ -283,15 +428,33 @@ def verify(
 ) -> None:
     """Run bound analyses and check the requirements they verify.
 
-    Exit codes: 0 all must-requirements pass; 1 a must-requirement failed or
-    an engine errored; 2 usage errors.
+    Exit codes: 0 all must-requirements pass; 1 a must-requirement failed,
+    an engine errored, or zero bindings were found (unless --allow-empty);
+    2 usage errors.
     """
     from datetime import UTC, datetime
 
-    from sysml2kit.verify import EngineRegistry, apply_results, run_verification
+    from sysml2kit.verify import (
+        BindingError,
+        EngineRegistry,
+        apply_results,
+        run_verification,
+        to_csv,
+        to_junit_xml,
+        to_markdown,
+    )
 
     if write_back and output is None:
         raise typer.BadParameter("--write-back needs -o/--output")
+    if policy not in ("all", "cheapest", "escalate"):
+        raise typer.BadParameter("--policy must be all, cheapest, or escalate")
+    if report_format not in ("json", "junit", "markdown", "csv"):
+        raise typer.BadParameter("--format must be json, junit, markdown, or csv")
+    if budget_s is not None and budget_s < 0:
+        raise typer.BadParameter("--budget-s must be non-negative")
+    if timeout_s is not None and timeout_s <= 0:
+        raise typer.BadParameter("--timeout-s must be positive")
+
     registry = EngineRegistry.discover()
     for item in engine or []:
         if "=" not in item or ":" not in item.split("=", 1)[1]:
@@ -300,28 +463,40 @@ def verify(
         module_name, func_name = target.split(":", 1)
         import importlib
 
-        registry.register(name, getattr(importlib.import_module(module_name), func_name))
+        try:
+            fn = getattr(importlib.import_module(module_name), func_name)
+        except (ImportError, AttributeError) as exc:
+            _fail(f"cannot load engine {item!r}: {exc}")
+        if not callable(fn):
+            _fail(f"engine target {item!r} is not callable")
+        registry.register(name, fn)
 
-    if policy not in ("all", "cheapest", "escalate"):
-        raise typer.BadParameter("--policy must be all, cheapest, or escalate")
     if len(files) > 1:
         if any(path.suffix != ".sysml" for path in files):
             raise typer.BadParameter("multiple files must all be .sysml")
-        from sysml2kit.backends import get_backend
+        from sysml2kit.backends import ParseError, get_backend
 
-        model = get_backend("sysmlpy").parse_files(files)
+        try:
+            model = get_backend("sysmlpy").parse_files(files)
+        except (ImportError, ParseError) as exc:
+            _fail(str(exc))
     else:
         model = _load(files[0])
-    run = run_verification(
-        model,
-        model_path=files[0],
-        registry=registry,
-        timestamp=datetime.now(UTC).isoformat(timespec="seconds"),
-        analyses=analysis,
-        policy=policy,  # type: ignore[arg-type]
-        budget_s=budget_s,
-        fidelities=fidelity,
-    )
+
+    try:
+        run = run_verification(
+            model,
+            model_path=files[0],
+            registry=registry,
+            timestamp=datetime.now(UTC).isoformat(timespec="seconds"),
+            analyses=analysis,
+            policy=policy,  # type: ignore[arg-type]
+            budget_s=budget_s,
+            fidelities=fidelity,
+            timeout_s=timeout_s,
+        )
+    except (BindingError, ValueError) as exc:
+        _fail(str(exc))
 
     if not run.analyses:
         typer.echo(
@@ -349,18 +524,33 @@ def verify(
     typer.echo(f"passed: {run.passed}")
 
     if report is not None:
-        report.write_text(run.model_dump_json(indent=2) + "\n")
+        if report_format == "json":
+            report_text = run.model_dump_json(indent=2) + "\n"
+        elif report_format == "junit":
+            report_text = to_junit_xml(run)
+        elif report_format == "markdown":
+            report_text = to_markdown(run)
+        else:
+            report_text = to_csv(run)
+        report.write_text(report_text, encoding="utf-8")
         typer.echo(f"wrote {report}")
     if write_back and output is not None:
-        import json as json_module
-
         from sysml2kit.interchange import model_to_json
 
         apply_results(model, run)
-        output.write_text(json_module.dumps(model_to_json(model), indent=2) + "\n")
+        output.write_text(json.dumps(model_to_json(model), indent=2) + "\n", encoding="utf-8")
         typer.echo(f"wrote {output}")
-    if not run.passed:
+    if not run.passed or (not run.analyses and not allow_empty):
         raise typer.Exit(code=1)
+
+
+def _count_non_doc_comments(text: str) -> int:
+    """Count standalone ``//`` and non-``doc`` ``/* ... */`` comments outside strings."""
+    line_comments = sum(1 for m in _LINE_COMMENT_RE.finditer(text) if m.group(1) is not None)
+    block_comments = sum(
+        1 for m in _NON_DOC_BLOCK_COMMENT_RE.finditer(text) if m.group(1) is not None
+    )
+    return line_comments + block_comments
 
 
 @app.command()
@@ -380,36 +570,41 @@ def fmt(
     """Reformat a .sysml file through the writer, refusing lossy rewrites.
 
     Safety gate: the input and the formatted output are both re-parsed; a
-    grammar-node count mismatch or a model-level diff means the rewrite would
-    drop content, and fmt refuses unless --lossy is passed.
+    grammar-node count mismatch, dropped comments, or a model-level diff
+    means the rewrite would lose content, and fmt refuses unless --lossy
+    is passed.
     """
     if file.suffix != ".sysml":
         raise typer.BadParameter("fmt operates on .sysml files")
-    from sysml2kit.backends import get_backend
+    from sysml2kit.backends import ParseError, get_backend
     from sysml2kit.backends.sysmlpy import grammar_signature
     from sysml2kit.diff import diff_models, render_diff
     from sysml2kit.text import write_model
 
-    source = file.read_text()
-    backend = get_backend("sysmlpy")
-    model = backend.parse(source, filename=str(file))
-    formatted = write_model(model)
+    source = file.read_text(encoding="utf-8")
+    try:
+        backend = get_backend("sysmlpy")
+        model = backend.parse(source, filename=str(file))
+        formatted = write_model(model)
+        before, after = grammar_signature(source), grammar_signature(formatted)
+        reparsed = backend.parse(formatted)
+    except (ImportError, ParseError, ValueError) as exc:
+        _fail(str(exc))
 
     losses: list[str] = []
-    before, after = grammar_signature(source), grammar_signature(formatted)
     for kind in sorted(set(before) | set(after)):
         if before.get(kind, 0) != after.get(kind, 0):
             losses.append(f"{kind}: {before.get(kind, 0)} -> {after.get(kind, 0)}")
-    # Dependency statements leave no node in the grammar signature at all, so
-    # a textual keyword count is the only guard that can see them.
-    import re as _re
-
+    comments_before = _count_non_doc_comments(source)
+    comments_after = _count_non_doc_comments(formatted)
+    if comments_before != comments_after:
+        losses.append(f"comments: {comments_before} -> {comments_after}")
     for keyword in ("dependency", "metadata", "satisfy", "allocate"):
-        n_before = len(_re.findall(rf"\b{keyword}\b", source))
-        n_after = len(_re.findall(rf"\b{keyword}\b", formatted))
+        n_before = len(re.findall(rf"\b{keyword}\b", source))
+        n_after = len(re.findall(rf"\b{keyword}\b", formatted))
         if n_before != n_after:
             losses.append(f"'{keyword}' statements: {n_before} -> {n_after}")
-    entries = diff_models(model, backend.parse(formatted), by_name=True)
+    entries = diff_models(model, reparsed, by_name=True)
     if entries:
         losses.append(render_diff(entries))
     if losses and not lossy:
@@ -426,7 +621,7 @@ def fmt(
         typer.echo(f"{file}: already formatted")
         return
     target = output or file
-    target.write_text(formatted)
+    target.write_text(formatted, encoding="utf-8")
     typer.echo(f"wrote {target}")
 
 
@@ -447,36 +642,44 @@ def export(
         str,
         typer.Option("--diagram", help="Mermaid view: trace (default) or tree."),
     ] = "trace",
+    include_untraced: Annotated[
+        bool,
+        typer.Option(
+            "--include-untraced",
+            help="Include requirements with no traceability links in mermaid trace view.",
+        ),
+    ] = False,
 ) -> None:
     """Convert a model file to interchange JSON, textual notation, or a mermaid diagram."""
     model = _load(file)
-    if stable_ids:
-        model.assign_stable_ids()
-    if to == "json":
-        import json
+    try:
+        if stable_ids:
+            model.assign_stable_ids()
+        if to == "json":
+            from sysml2kit.interchange import model_to_json
 
-        from sysml2kit.interchange import model_to_json
+            text = json.dumps(model_to_json(model), indent=2) + "\n"
+        elif to == "sysml":
+            from sysml2kit.text import write_model
 
-        text = json.dumps(model_to_json(model), indent=2) + "\n"
-    elif to == "sysml":
-        from sysml2kit.text import write_model
+            text = write_model(model)
+        elif to == "mermaid":
+            from sysml2kit.views import to_mermaid_trace, to_mermaid_tree
 
-        text = write_model(model)
-    elif to == "mermaid":
-        from sysml2kit.views import to_mermaid_trace, to_mermaid_tree
-
-        if diagram == "trace":
-            text = to_mermaid_trace(model)
-        elif diagram == "tree":
-            text = to_mermaid_tree(model)
+            if diagram == "trace":
+                text = to_mermaid_trace(model, include_untraced=include_untraced)
+            elif diagram == "tree":
+                text = to_mermaid_tree(model)
+            else:
+                raise typer.BadParameter("--diagram must be 'trace' or 'tree'")
         else:
-            raise typer.BadParameter("--diagram must be 'trace' or 'tree'")
-    else:
-        raise typer.BadParameter("--to must be 'json', 'sysml', or 'mermaid'")
+            raise typer.BadParameter("--to must be 'json', 'sysml', or 'mermaid'")
+    except ValueError as exc:
+        _fail(str(exc))
     if output is None:
         typer.echo(text, nl=False)
     else:
-        output.write_text(text)
+        output.write_text(text, encoding="utf-8")
         typer.echo(f"wrote {output}")
 
 

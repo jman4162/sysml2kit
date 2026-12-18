@@ -102,3 +102,27 @@ def test_requirement_spec_schema_is_frozen():
         "satisfied_by",
         "verified_by",
     }
+
+
+def test_boolean_threshold_ignored_and_definition_inheritance():
+    model = Model()
+    pkg = builder.pkg(model, "P")
+    rdef = builder.req_def(model, "EirpReq", owner=pkg)
+    builder.attr(model, "metricKey", "eirp_dbw", owner=rdef)
+    builder.attr(model, "op", ">=", owner=rdef)
+    builder.attr(model, "severity", "should", owner=rdef)
+
+    req_inherited = builder.req(model, "R1", "Eirp1", owner=pkg, definition=rdef)
+    builder.attr(model, "threshold", 50.0, owner=req_inherited, unit="dBW")
+
+    req_bool = builder.req(model, "R2", "BoolThresh", owner=pkg)
+    builder.attr(model, "metricKey", "flag", owner=req_bool)
+    builder.attr(model, "threshold", True, owner=req_bool)
+    builder.attr(model, "op", ">=", owner=req_bool)
+
+    specs = {s.id: s for s in extract_requirements(model)}
+    assert specs["R1"].metric_key == "eirp_dbw"
+    assert specs["R1"].op == ">="
+    assert specs["R1"].value == 50.0
+    assert specs["R1"].severity == "should"
+    assert specs["R2"].value is None  # bool is not treated as 1.0

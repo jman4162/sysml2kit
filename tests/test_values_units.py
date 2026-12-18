@@ -40,3 +40,20 @@ def test_convert():
 def test_dimensionality():
     assert check_dimensionality("GHz", "Hz")
     assert not check_dimensionality("GHz", "kg")
+
+
+def test_render_bool_none_and_escaped_strings():
+    assert AttributeValue(value=True).render() == "true"
+    assert AttributeValue(value=False).render() == "false"
+    assert AttributeValue(value=None).render() == "null"
+    assert AttributeValue(value='a"b\\c').render() == '"a\\"b\\\\c"'
+
+
+def test_rf_decibel_conversions_and_dimensionality():
+    assert convert(0.0, "dBd", "dBi") == pytest.approx(2.1506)
+    assert convert(2.1506, "dBi", "dBd") == pytest.approx(0.0)
+    assert check_dimensionality("dBi", "dBd")
+    assert not check_dimensionality("dBi", "dBK")
+    assert not check_dimensionality("dBi", "dBc")
+    with pytest.raises(ValueError, match="cannot convert"):
+        convert(10.0, "dBi", "dBK")

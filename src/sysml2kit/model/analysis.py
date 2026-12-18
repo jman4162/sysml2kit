@@ -1,4 +1,4 @@
-"""Analysis case elements (stubs in v0.1: subject and objective, no actions)."""
+"""Analysis and verification case elements."""
 
 from __future__ import annotations
 
@@ -11,6 +11,18 @@ class AnalysisCaseDefinition(Element):
 
 class AnalysisCaseUsage(Element):
     """An analysis occurrence with a subject and an objective statement."""
+
+    definition: Ref | None = None
+    subject: Ref | None = None
+    objective: str | None = None
+
+
+class VerificationCaseDefinition(Element):
+    """A reusable definition of a verification case."""
+
+
+class VerificationCaseUsage(Element):
+    """A verification occurrence with a subject and an objective statement."""
 
     definition: Ref | None = None
     subject: Ref | None = None

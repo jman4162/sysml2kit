@@ -13,19 +13,38 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 
+def _escape_string(text: str) -> str:
+    """Escape a string literal for SysML v2 textual notation."""
+    escaped = (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
 class AttributeValue(BaseModel):
     """A literal value with optional unit text and provenance."""
 
     model_config = ConfigDict(frozen=True)
 
-    value: float | int | str | bool | None = None
+    value: bool | int | float | str | None = None
     unit: str | None = None
     source: str | None = None
     confidence: Literal["low", "medium", "high"] | None = None
 
     def render(self) -> str:
         """Render as textual-notation value text, e.g. ``52.0 [dBW]``."""
-        body = f'"{self.value}"' if isinstance(self.value, str) else str(self.value)
-        if self.unit:
+        if self.value is None:
+            body = "null"
+        elif isinstance(self.value, bool):
+            body = "true" if self.value else "false"
+        elif isinstance(self.value, str):
+            body = _escape_string(self.value)
+        else:
+            body = str(self.value)
+        if self.unit and self.value is not None:
             return f"{body} [{self.unit}]"
         return body

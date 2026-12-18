@@ -101,5 +101,69 @@ def test_assign_stable_ids_is_deterministic(vehicle: Model):
 
 
 def test_assign_stable_ids_remaps_refs(vehicle: Model):
+    battery = vehicle.find(name="battery")[0]
     vehicle.assign_stable_ids()
     assert vehicle.check_refs() == []
+    # Existing element handles remain valid after stable-id assignment.
+    assert vehicle.qualified_name(battery) == "Vehicle::battery"
+
+
+def test_add_failure_is_atomic_and_rejects_self_cycle():
+    model = Model()
+    p = Package(declared_name="P")
+    with pytest.raises(KeyError):
+        model.add(p, owner=Package(declared_name="Missing"))
+    assert p.element_id not in model.elements
+    assert model.roots == []
+
+    with pytest.raises(ValueError, match="cannot own itself"):
+        model.add(p, owner=p)
+    assert p.element_id not in model.elements
+
+
+def test_reparent_and_cycle_prevention():
+    from sysml2kit.model import builder
+
+    model = Model()
+    pkg = builder.pkg(model, "Root")
+    a = builder.part(model, "a", owner=pkg)
+    b = builder.part(model, "b", owner=a)
+    model.reparent(b, pkg)
+    assert model.qualified_name(b) == "Root::b"
+    with pytest.raises(ValueError, match="cycle"):
+        model.reparent(pkg, b)
+
+
+def test_assign_stable_ids_remaps_opaque_raw_ids():
+    from sysml2kit.interchange import model_from_json, model_to_json
+    from sysml2kit.model import OpaqueElement, builder
+
+    model = Model()
+    pkg = builder.pkg(model, "Pkg")
+    opaque = OpaqueElement(
+        declared_name="charging",
+        type_name="StateUsage",
+        raw={
+            "@id": "00000000-0000-4000-8000-000000000abc",
+            "@type": "StateUsage",
+            "declaredName": "charging",
+            "owningRelatedElement": {"@id": str(pkg.element_id)},
+        },
+    )
+    opaque.element_id = opaque.element_id  # keep random uuid first
+    opaque.raw["@id"] = str(opaque.element_id)
+    model.add(opaque, owner=pkg)
+    model.assign_stable_ids()
+    assert opaque.raw["@id"] == str(opaque.element_id)
+    assert opaque.raw["owningRelatedElement"]["@id"] == str(pkg.element_id)
+    restored = model_from_json(model_to_json(model))
+    assert restored.find_by_qualified_name("Pkg::charging") is not None
+
+
+def test_top_level_facade(tmp_path, vehicle: Model):
+    import sysml2kit
+
+    out = sysml2kit.save(vehicle, tmp_path / "v.json", stable_ids=True)
+    loaded = sysml2kit.load(out)
+    assert len(loaded.elements) == len(vehicle.elements)
+    assert not [i for i in sysml2kit.validate(loaded) if i.severity == "error"]

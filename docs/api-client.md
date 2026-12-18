@@ -9,17 +9,21 @@ from sysml2kit.api import SysMLApiClient
 
 with SysMLApiClient("https://models.example.com", token="…") as client:
     for project in client.list_projects():
-        print(project.id, project.name)
-    model = client.list_elements(project_id, commit_id)  # -> sysml2kit Model
-    client.push_model(project_id, model, message="update")
+        print(project.id, project.name, project.default_branch)
+    commit = client.head_commit(project_id, branch="main")
+    model = client.list_elements(project_id, commit.id)  # paginated -> sysml2kit Model
+    client.push_model(project_id, model, branch="main", message="update")
 ```
 
-Covered in v0.1: `list_projects`, `get_project`, `list_branches`,
-`list_commits`, `get_commit`, `get_element`, `list_elements` (returns a
-`Model` via the interchange reader), `create_project`, and `push_model`
-(POSTs a commit whose change set inserts the model's records). Branch
-management and merges are not covered yet.
+Covered endpoints: `list_projects`, `get_project`, `create_project`,
+`delete_project`, `list_branches`, `create_branch`, `list_commits`,
+`get_commit`, `head_commit` (branch-aware), `get_element`, `list_elements`
+(returns a `Model` via the interchange reader), `query_elements`, and
+`push_model` (two-phase commit pushing elements with `aliasIds` followed by
+`OwningMembership` records).
 
+All list endpoints follow RFC-5988 `Link: <...>; rel="next"` pagination
+automatically and retry transient `429`/`502`/`503`/`504` and transport errors.
 Failures raise `ApiError(status, detail)`. The client sends the bearer token
 to whatever base URL you configure; use HTTPS.
 
@@ -34,16 +38,18 @@ does the same in CI). The CLI mirrors the client:
 ```bash
 export SYSML2KIT_API_URL=http://localhost:9000
 sysml2kit api projects
+sysml2kit api branches demo
+sysml2kit api commits demo
 sysml2kit api push model.json --project demo --create
-sysml2kit api pull demo -o pulled.json
+sysml2kit api pull demo --branch main -o pulled.json
 ```
 
 The pilot speaks the full abstract syntax, so `push_model` adapts records on
-the way out and the interchange reader tolerates the differences on the way
-back. What survives a server round trip: element kinds, names, short names,
-requirement text. What does not (documented degradations — full fidelity
-lives in interchange JSON files): ownership (the pilot models it as
-OwningMembership elements and ignores our owner key), verify/derive kinds
-(pushed as `Dependency`), multiplicity and doc strings (dropped), and
-element ids (the server mints its own, so stable-id workflows are
-local-file-only).
+the way out (two commits: elements with `aliasIds`, then `OwningMembership`
+records mapped to server-minted IDs) and the interchange reader folds
+`OwningMembership` back into the owner map on read. What survives a server
+round trip: element kinds, names, short names, requirement text, and
+ownership. What degrades (documented pilot-dialect differences — full
+fidelity lives in interchange JSON files): verify/derive kinds push as
+`Dependency` (carrying `verify_`/`derive_` names), multiplicity and doc
+strings are dropped by the pilot, and element ids are server-minted.

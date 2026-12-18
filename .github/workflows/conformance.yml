@@ -6,6 +6,11 @@ name: conformance
 # sha256-pinned, never committed).
 
 on:
+  pull_request:
+    paths:
+      - "src/sysml2kit/text/**"
+      - "tests/fixtures/**"
+      - "tools/conformance/**"
   schedule:
     - cron: "17 6 * * 1" # Mondays 06:17 UTC
   workflow_dispatch:
@@ -29,4 +34,5 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
-      - run: uv run --no-project python tools/conformance/run_oracle.py
+      - run: uv sync --no-dev
+      - run: uv run python tools/conformance/run_oracle.py
