@@ -145,14 +145,37 @@ def test_documented_loss_dependency_statements():
     assert "VerifyRelationship" not in kinds
 
 
-def test_documented_loss_connection_endpoints():
-    """Pinned upstream loss: connect endpoints are discarded by the visitor."""
+def test_connection_endpoints_round_trip():
+    """Connection endpoints survive parsing natively on sysmlpy 0.106+."""
     model = parse(
         "package P { part a { port pa; } part b { port pb; } connection c connect a.pa to b.pb; }"
     )
     conn = model.find(name="c")[0]
-    assert conn.source is None  # type: ignore[attr-defined]
-    assert conn.target is None  # type: ignore[attr-defined]
+    assert conn.source is not None  # type: ignore[attr-defined]
+    assert conn.target is not None  # type: ignore[attr-defined]
+    assert model.qualified_name(conn.source.target) == "P::a::pa"  # type: ignore[attr-defined]
+    assert model.qualified_name(conn.target.target) == "P::b::pb"  # type: ignore[attr-defined]
+
+
+def test_standard_verification_case_and_objective_verify():
+    """Standard SysML v2 verification cases with objective { verify req; } parse natively."""
+    from sysml2kit.model import VerificationCaseUsage, VerifyRelationship
+
+    model = parse(
+        "package P {\n"
+        "    requirement <'R1'> A;\n"
+        "    verification def BenchDef;\n"
+        "    verification bench : BenchDef { objective { verify A; } }\n"
+        "}\n"
+    )
+    ver = model.find_by_qualified_name("P::bench")
+    assert isinstance(ver, VerificationCaseUsage)
+    assert ver.definition is not None
+    assert model.resolve(ver.definition).declared_name == "BenchDef"
+    rels = model.relationships(kind=VerifyRelationship)
+    assert len(rels) == 1
+    assert model.resolve(rels[0].source).declared_name == "bench"
+    assert model.resolve(rels[0].target).declared_name == "A"
 
 
 def test_builder_write_parse_round_trip_is_lossless_for_covered_subset():
@@ -284,3 +307,96 @@ def test_plain_named_metadata_is_not_a_binding():
     analysis = builder.analysis(model, "study", owner=pkg)
     builder.metadata(model, analysis, {"engine": "a"}, name="somethingElse")
     assert extract_bindings(model) == []
+
+
+def test_boolean_and_negative_and_escaped_attributes_round_trip():
+    src = (
+        "package P {\n"
+        "    attribute flag = true;\n"
+        "    attribute off = false;\n"
+        "    attribute sll = -16.0 [dB];\n"
+        "    attribute offset = -5;\n"
+        "    attribute gain = -3.25;\n"
+        "    attribute step = 1.5e-3 [Hz];\n"
+        '    attribute note = "a \\"quoted\\" value";\n'
+        "    part 'state';\n"
+        "}\n"
+    )
+    model = parse(src)
+    assert model.find(name="flag")[0].value.value is True  # type: ignore[attr-defined]
+    assert model.find(name="off")[0].value.value is False  # type: ignore[attr-defined]
+    sll_val = model.find(name="sll")[0].value  # type: ignore[attr-defined]
+    assert sll_val.value == pytest.approx(-16.0)
+    assert sll_val.unit == "dB"
+    assert model.find(name="offset")[0].value.value == -5  # type: ignore[attr-defined]
+    assert model.find(name="gain")[0].value.value == pytest.approx(-3.25)  # type: ignore[attr-defined]
+    step_val = model.find(name="step")[0].value  # type: ignore[attr-defined]
+    assert step_val.value == pytest.approx(1.5e-3)
+    assert step_val.unit == "Hz"
+    assert model.find(name="note")[0].value.value == 'a "quoted" value'  # type: ignore[attr-defined]
+    assert model.find(name="state")[0].declared_name == "state"
+
+    reparsed = parse(write_model(model))
+    assert reparsed.find(name="flag")[0].value.value is True  # type: ignore[attr-defined]
+    assert reparsed.find(name="sll")[0].value.value == pytest.approx(-16.0)  # type: ignore[attr-defined]
+    assert reparsed.find(name="sll")[0].value.unit == "dB"  # type: ignore[attr-defined]
+    assert reparsed.find(name="offset")[0].value.value == -5  # type: ignore[attr-defined]
+    assert reparsed.find(name="note")[0].value.value == 'a "quoted" value'  # type: ignore[attr-defined]
+
+
+def test_multi_package_scoped_typing_and_typed_subject():
+    src = (
+        "package A { part def Sensor; part s : Sensor; }\n"
+        "package B {\n"
+        "    part def Sensor;\n"
+        "    part s : Sensor;\n"
+        "    requirement <'R1'> Check { subject x : Sensor; }\n"
+        "}\n"
+    )
+    model = parse(src)
+    sa = model.find_by_qualified_name("A::s")
+    sb = model.find_by_qualified_name("B::s")
+    assert isinstance(sa, PartUsage)
+    assert sa.definition is not None
+    assert isinstance(sb, PartUsage)
+    assert sb.definition is not None
+    assert model.qualified_name(sa.definition.target) == "A::Sensor"
+    assert model.qualified_name(sb.definition.target) == "B::Sensor"
+    req = model.find_by_qualified_name("B::Check")
+    assert isinstance(req, RequirementUsage)
+    assert req.subject is not None
+    assert model.qualified_name(req.subject.target) == "B::Sensor"
+
+
+def test_metadata_redefines_syntax_and_satcom_fixture_verify_links():
+    from pathlib import Path
+
+    from sysml2kit.model import VerifyRelationship
+
+    model = parse(
+        "package P { analysis ana; metadata verificationBinding about ana { "
+        ':>> engine = "fake"; payload.msg = "hi \\"there\\""; } }'
+    )
+    (binding,) = extract_bindings(model)
+    assert binding.engine == "fake"
+    assert binding.overrides["msg"] == 'hi "there"'
+
+    satcom = parse(Path("tests/fixtures/SatcomTerminal28GHz.sysml").read_text(encoding="utf-8"))
+    assert len(satcom.relationships(kind=VerifyRelationship)) == 8
+
+
+def test_backend_entry_point_registration():
+    from sysml2kit.backends import available_backends, register_backend
+
+    class DummyBackend:
+        name = "dummy-test"
+
+        def parse(self, text: str, *, filename: str | None = None) -> Model:
+            return Model()
+
+        def parse_files(self, paths):
+            return Model()
+
+    register_backend("dummy-test", DummyBackend)
+    assert "dummy-test" in available_backends()
+    assert get_backend("dummy-test").name == "dummy-test"

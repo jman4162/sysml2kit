@@ -5,8 +5,29 @@ on:
     tags: ["v*"]
 
 jobs:
+  verify:
+    name: lint, typecheck & test gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv sync --group test
+      - run: uv run pytest -m "not parse and not api and not conformance"
+      - run: uv sync --all-extras --group dev
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+      - run: uv run pytest -m "not api and not conformance"
+      - run: uv run mkdocs build --strict
+
   build:
     name: build & inspect
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -14,9 +35,25 @@ jobs:
           fetch-depth: 0
       - uses: hynek/build-and-inspect-python-package@v2
 
+  smoke-install:
+    name: clean-venv wheel smoke test
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Packages
+          path: dist
+      - uses: astral-sh/setup-uv@v7
+      - run: |
+          uv venv /tmp/smoke-venv
+          uv pip install --python /tmp/smoke-venv/bin/python dist/*.whl
+          /tmp/smoke-venv/bin/sysml2kit version
+          /tmp/smoke-venv/bin/python -c "import sysml2kit; m = sysml2kit.Model(); sysml2kit.builder.pkg(m, 'Smoke'); assert sysml2kit.validate(m) is not None"
+
   publish:
     name: publish to PyPI
-    needs: build
+    needs: [build, smoke-install]
     runs-on: ubuntu-latest
     environment:
       name: pypi

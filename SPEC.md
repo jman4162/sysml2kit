@@ -22,7 +22,7 @@ profile* — chosen to cover requirements-driven architecture work:
 | Structure | `Package`, `PartDefinition`, `PartUsage`, `PortDefinition`, `PortUsage`, `InterfaceDefinition`, `ConnectionUsage` |
 | Values | `AttributeDefinition`, `AttributeUsage` |
 | Requirements | `RequirementDefinition`, `RequirementUsage`, `ConstraintUsage` |
-| Analysis | `AnalysisCaseDefinition`, `AnalysisCaseUsage` |
+| Analysis & Verification | `AnalysisCaseDefinition`, `AnalysisCaseUsage`, `VerificationCaseDefinition`, `VerificationCaseUsage` |
 | Traceability | `SatisfyRelationship`, `VerifyRelationship`, `DeriveRelationship`, `AllocateRelationship` |
 | Annotation | `MetadataDefinition`, `MetadataUsage` |
 
@@ -44,29 +44,26 @@ not drop elements the profile lacks classes for.
 - **Units are strings on `AttributeValue`** (e.g. `"dBW"`), checked against
   pint on validation, not references into the ISQ/SI model libraries. The
   textual writer emits them in `[...]` value annotations.
-- **Documentation is a field** (`Element.doc`), not an owned `Documentation`
-  element; the writer emits `doc /* ... */` bodies.
+- **Documentation is stored directly on `Element.doc`** rather than as an owned
+  `Documentation` element; the writer emits `doc /* ... */` bodies.
 
-## Text parse fidelity (sysmlpy backend, 0.36.x)
+## Text parse fidelity (sysmlpy backend, 0.106+)
 
 The backend parses via ``sysmlpy.load_grammar_antlr`` and walks the raw
-ANTLR dict (the wrapper-object loader rebuilds usage bodies lossily and is
-not used). The backend also applies guarded runtime patches to sysmlpy's visitor
-(``backends/_sysmlpy_patches.py``; upstream: mycr0ft/sysmlpy #6 and #7 plus
-the metadata-body issue filed with them). Patches activate only for sysmlpy
-0.3x with the expected visitor surface; otherwise the pre-patch losses
-apply and their tests document them.
+ANTLR dict directly with no runtime monkey-patching.
 
-| Round-trips (with patches active) | Still lost |
+| Round-trips natively | Still lost |
 |---|---|
-| names, short names | unnamed `dependency A to B;` statements (the writer emits named `verify_N`/`derive_N` dependencies, which reify) |
-| docs (package/part/requirement scope) | `connect a.pa to b.pb;` endpoints |
-| feature typing, incl. cross-package | `verification` case usages (dropped entirely) |
-| multiplicity | metadata inside definition/case bodies (hence the package-level placement convention below) |
-| attribute values with units | value provenance (`source`/`confidence` have no textual slot) |
-| requirement subject and text | |
-| satisfy, verify, derive, allocate | |
-| package-level metadata with scalar values (verificationBinding included) | |
+| names, short names, reserved keywords (quoted) | unnamed `dependency A to B;` statements (preserved as `OpaqueElement` on parse, not re-emitted as executable `verify`/`derive`; the writer emits named `verify_N`/`derive_N` dependencies) |
+| docs (package/part/requirement/attribute/connection scope) | metadata inside `analysis`/`part def` bodies (hence the package-level placement convention below) |
+| feature typing, incl. cross-package and scoped names | value provenance (`source`/`confidence` have no textual slot) |
+| multiplicity | |
+| attribute values (numbers, booleans, escaped strings) with units | |
+| requirement subject (`subject b;` and `subject s : Type;`) and text | |
+| `connect a.pa to b.pb;` endpoints | |
+| `satisfy`, `verify`, `derive`, `allocate` | |
+| `verification` case definitions and usages, incl. `objective { verify req; }` | |
+| package-level metadata with scalar values, incl. `:>>` redefinition syntax (`verificationBinding` included) | |
 
 Verify/derive encode as **named dependencies**: ``dependency verify_1 from
 ana to R1;`` — the ``verify_``/``derive_`` name prefix is the round-trip
@@ -92,9 +89,9 @@ JSON. Remaining losses are pinned by tests in
 
 ## Verification binding convention
 
-A ``MetadataUsage`` annotating an ``AnalysisCaseUsage`` binds that
-analysis to an executable engine when it is recognizable as a
-``verificationBinding`` in either of two forms:
+A ``MetadataUsage`` annotating an ``AnalysisCaseUsage`` or
+``VerificationCaseUsage`` binds that case to an executable engine when it is
+recognizable as a ``verificationBinding`` in either of two forms:
 
 - the usage itself is named ``verificationBinding``
   (``metadata verificationBinding about study {...}``), or
@@ -111,9 +108,15 @@ per the metadata model):
 |---|---|---|
 | ``engine`` | str, required | registry name, e.g. ``"phased-array-systems"`` |
 | ``configRef`` | str, optional | ``.yaml``/``.yml``/``.json`` payload file next to the model file (resolved relative to its directory, containment-checked; no ``..``) |
-| ``payload.<dotted>`` | scalar, optional | override deep-merged over the loaded config; dotted keys expand to nested dicts |
+| ``modelRef.<dotted>`` | str, optional | qualified attribute path in the model (optionally with ``[unit]`` conversion, e.g. ``"Vehicle::battery::capacity [Wh]"``), pulled live into the payload before ``payload.*`` overrides |
+| ``payload.<dotted>`` | scalar, optional | override deep-merged over the loaded config and model refs; dotted keys expand to nested dicts |
 | ``fidelity`` | str, optional | rung label; sibling bindings on one analysis form a fidelity ladder (labels must be distinct, rule S2K010) |
-| ``costSeconds`` | number, optional | declared wall-clock estimate; orders the ladder and gates the escalate policy's budget |
+| ``costSeconds`` | number, optional | non-negative declared wall-clock estimate; orders the ladder, determines authoritative write-back rank, and gates the escalate policy's budget (rule S2K012) |
+
+Engines may return plain numbers (interpreted in the requirement's threshold
+unit) or unit-annotated values (``{"value": 420000.0, "unit": "m"}`` or
+``(420000.0, "m")``), which the runner converts to the requirement unit via
+``sysml2kit.units`` and flags as ``unknown`` on dimensional mismatch.
 
 Engines resolve **by name** against a registry populated from the
 ``sysml2kit.engines`` entry-point group and explicit caller registration.

@@ -1,13 +1,12 @@
 # Quickstart
 
-Build a model, run the traceability queries, and emit both output formats.
+Build a model, run traceability queries, validate, and emit both output formats.
 
 ```python
+import sysml2kit
 from sysml2kit import Model, builder
-from sysml2kit.query import trace_matrix, unverified_requirements
+from sysml2kit.query import impact_analysis, trace_matrix, unverified_requirements
 from sysml2kit.text import write_model
-from sysml2kit.interchange import write_json
-from sysml2kit.validation import validate
 
 model = Model()
 pkg = builder.pkg(model, "Vehicle")
@@ -23,25 +22,25 @@ builder.satisfy(model, source=battery, target=range_req)
 
 print(unverified_requirements(model))  # [REQ-001] - nothing verifies it yet
 print(trace_matrix(model).render())  # requirement-by-part grid
-for issue in validate(model):
+print(impact_analysis(model, battery))  # elements affected by battery changes
+for issue in sysml2kit.validate(model):
     print(issue.rule_id, issue.severity, issue.message)
 
 print(write_model(model))  # SysML v2 textual notation
-write_json(model, "vehicle.json")  # Systems Modeling API interchange
+sysml2kit.save(model, "vehicle.json", stable_ids=True)  # Systems Modeling API JSON
 ```
 
 The same operations from the command line:
 
 ```bash
 sysml2kit show vehicle.json --traceability
-sysml2kit validate vehicle.json
-sysml2kit export vehicle.json --to sysml
+sysml2kit validate vehicle.json --format sarif
+sysml2kit export vehicle.json --to sysml -o vehicle.sysml
 ```
 
-Reading `.sysml` text back requires the parse extra:
+Reloading `.json` or `.sysml` (multi-file `.sysml` included) uses `sysml2kit.load`
+(reading `.sysml` text requires `pip install "sysml2kit[parse]"`):
 
 ```python
-from sysml2kit.backends import get_backend
-
-model = get_backend("sysmlpy").parse(open("vehicle.sysml").read())
+model = sysml2kit.load("vehicle.sysml")
 ```

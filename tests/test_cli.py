@@ -82,6 +82,20 @@ def test_export_json_stable_ids_round_trip(tmp_path, vehicle):
 
 def test_unsupported_extension(tmp_path):
     bad = tmp_path / "model.xmi"
-    bad.write_text("<xmi/>")
+    bad.write_text("<xmi/>", encoding="utf-8")
     result = runner.invoke(app, ["show", str(bad)])
     assert result.exit_code != 0
+
+
+def test_validate_sarif_json_and_ignore(tmp_path, vehicle):
+    builder.pkg(vehicle, "EmptyPkg")
+    path = write_vehicle(tmp_path, vehicle)
+    sarif_res = runner.invoke(app, ["validate", str(path), "--format", "sarif"])
+    assert sarif_res.exit_code == 0
+    sarif = json.loads(sarif_res.output)
+    assert sarif["version"] == "2.1.0"
+    assert any(r["ruleId"] == "S2K008" for r in sarif["runs"][0]["results"])
+
+    ignored = runner.invoke(app, ["validate", str(path), "--format", "json", "--ignore", "S2K008"])
+    assert ignored.exit_code == 0
+    assert not any(i["rule_id"] == "S2K008" for i in json.loads(ignored.output))

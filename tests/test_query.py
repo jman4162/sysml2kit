@@ -57,3 +57,26 @@ def test_trace_matrix(vehicle: Model):
     mass = req_by_short(vehicle, "REQ-002")
     battery = vehicle.find(name="battery")[0]
     assert matrix.cells[(str(mass.element_id), str(battery.element_id))] == {"satisfy"}
+
+
+def test_scoped_order_matches_unscoped_and_impact_and_summary(vehicle: Model):
+    from sysml2kit.query import impact_analysis, trace_summary
+
+    pkg = vehicle.find(name="Vehicle")[0]
+    assert [r.declared_short_name for r in requirements_in(vehicle, pkg)] == [
+        r.declared_short_name for r in requirements_in(vehicle)
+    ]
+    assert [p.declared_name for p in parts_of(vehicle, pkg)] == [
+        p.declared_name for p in parts_of(vehicle)
+    ]
+
+    battery = vehicle.find(name="battery")[0]
+    impact = impact_analysis(vehicle, battery)
+    assert "Vehicle::Range" in impact["requirements"]
+    assert "Vehicle::BatteryMass" in impact["requirements"]
+    assert "Vehicle::RangeAnalysis" in impact["analyses"]
+
+    summary = trace_summary(vehicle)
+    assert summary["requirement_count"] == 2
+    assert summary["satisfied_pct"] == 50.0
+    assert summary["verified_pct"] == 50.0

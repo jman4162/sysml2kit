@@ -35,3 +35,24 @@ def test_empty_model():
     model = Model()
     assert to_mermaid_trace(model) == "flowchart LR\n"
     assert to_mermaid_tree(model) == "flowchart TD\n"
+
+
+def test_mermaid_reserved_ids_collisions_and_untraced():
+    from sysml2kit.model import builder
+
+    model = Model()
+    end_pkg = builder.pkg(model, "end")  # Mermaid reserved keyword
+    builder.part(model, "foo-bar", owner=end_pkg)
+    builder.part(model, "foo_bar", owner=end_pkg)
+    builder.req(model, "REQ-ORPHAN", "Isolated", owner=end_pkg)
+
+    tree = to_mermaid_tree(model)
+    assert 'n_end["end"]' in tree
+    # Both colliding sanitized names appear as distinct node IDs
+    assert tree.count('("foo-bar")') == 1
+    assert tree.count('("foo_bar")') == 1
+
+    trace_default = to_mermaid_trace(model)
+    assert "REQ-ORPHAN" not in trace_default
+    trace_all = to_mermaid_trace(model, include_untraced=True)
+    assert '{{"REQ-ORPHAN"}}' in trace_all

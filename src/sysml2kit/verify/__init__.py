@@ -7,9 +7,11 @@ from sysml2kit.verify.binding import (
     build_payload,
     extract_bindings,
 )
-from sysml2kit.verify.engines import Engine, EngineNotFoundError, EngineRegistry
+from sysml2kit.verify.engines import Engine, EngineNotFoundError, EngineRegistry, MetricValue
+from sysml2kit.verify.reports import to_csv, to_junit_xml, to_markdown
 from sysml2kit.verify.runner import (
     AnalysisResult,
+    Policy,
     RequirementVerdict,
     VerificationRun,
     apply_results,
@@ -23,6 +25,8 @@ __all__ = [
     "Engine",
     "EngineNotFoundError",
     "EngineRegistry",
+    "MetricValue",
+    "Policy",
     "RequirementVerdict",
     "VerificationBinding",
     "VerificationRun",
@@ -30,4 +34,7 @@ __all__ = [
     "build_payload",
     "extract_bindings",
     "run_verification",
+    "to_csv",
+    "to_junit_xml",
+    "to_markdown",
 ]

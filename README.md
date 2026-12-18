@@ -9,11 +9,14 @@
 API-first Python tooling for building, querying, validating, and automating
 SysML v2 models.
 
-> **Status: pre-alpha.** The 0.4.x line covers the full loop: model, writer,
-> interchange, queries, validation, diff, mermaid views, parse backend, MCP
-> server, API client with a live-server harness, and multi-fidelity
-> verification execution. The API may still move between minor versions; pin
-> an exact version if you depend on it. Changes: [CHANGELOG.md](CHANGELOG.md).
+> **Status: alpha.** The 0.5.x line covers the full engineering and agent
+> loop: model, deterministic writer, JSON interchange, traceability and impact
+> queries, S2K validation (with SARIF), diff, mermaid views, pluggable parse
+> backends, a workspace-confined 12-tool MCP server (including model authoring
+> and querying), a paginated Systems Modeling API client, and unit-aware,
+> model-bound multi-fidelity verification execution with CI reporters. The API
+> may still shift before 1.0; pin a minor range if you depend on it. Changes:
+> [CHANGELOG.md](CHANGELOG.md).
 
 `sysml2kit` is the requirements/architecture/traceability layer for
 engineering automation stacks: build a system model in Python, emit standard
@@ -27,32 +30,43 @@ https://jman4162.github.io/sysml2kit/
 ## What it does
 
 - **Object model**: a documented subset of SysML v2 (packages, parts, ports,
-  attributes with units, requirements, satisfy/verify/derive/allocate,
-  analysis cases) as pydantic models, with an opaque passthrough for elements
-  outside the subset so richer models survive a round trip.
-- **Textual notation writer**: deterministic `.sysml` output. Parsing is
-  delegated to a pluggable backend (`pip install sysml2kit[parse]` installs
-  [sysmlpy](https://github.com/mycr0ft/sysmlpy)); the kit itself does not
-  reimplement the grammar.
-- **JSON interchange**: read/write the Systems Modeling API serialization,
-  the format the standard REST API speaks.
-- **Traceability queries**: unsatisfied/unverified requirements, allocation
-  tables, requirement-to-part trace matrices.
-- **Validation and diff**: rule-based model checks and element-level diffs.
+  interfaces, connections, attributes with units, requirements, constraints,
+  satisfy/verify/derive/allocate, analysis and verification cases, metadata) as
+  pydantic models, with an opaque passthrough for elements outside the subset
+  so richer models survive a round trip.
+- **Textual notation writer & pluggable parsers**: deterministic `.sysml`
+  output with reserved-keyword quoting and comment-preserving `fmt` gating.
+  Parsing delegates to pluggable backends (`sysml2kit.backends` entry points;
+  `pip install sysml2kit[parse]` installs [sysmlpy](https://github.com/mycr0ft/sysmlpy)).
+- **JSON interchange**: read/write the Systems Modeling API serialization with
+  cycle/duplicate guards and `OpaqueElement` ownership/stable-id preservation.
+- **Traceability & impact queries**: unsatisfied/unverified requirements,
+  allocation tables, requirement-to-part trace matrices, coverage summaries,
+  and transitive change-impact analysis.
+- **Validation and diff**: rules `S2K001`–`S2K012` with rule filtering, SARIF
+  2.1.0 output for GitHub Code Scanning, and element-level diffs.
 - **Verification execution**: `verificationBinding` metadata binds an
-  analysis case to an engine from the `sysml2kit.engines` entry-point group;
-  `sysml2kit verify` runs it and checks each requirement with margins, and
-  can write results back into the model with provenance. Sibling bindings
-  labeled with `fidelity`/`costSeconds` form a fidelity ladder: `--policy
-  all` reports the cross-rung spread as an error bar, `--policy escalate
-  --budget-s N` spends a compute budget on the thinnest margins first, and
-  every run records measured seconds per rung. The whole loop — bindings,
-  verify links, policies — works from `.sysml` text as well as JSON.
-- **Mermaid views**: ownership-tree and requirement-trace diagrams.
-- **MCP server**: nine tools for agents (`sysml2kit mcp serve`).
-- **API client**: a thin HTTP client for the OMG Systems Modeling API and
-  Services endpoints, plus a docker compose harness running the pilot
-  implementation for live round-trip testing.
+  analysis or verification case to an engine from the `sysml2kit.engines`
+  entry-point group; `modelRef.<dotted>` pulls live model attribute values
+  (with `pint` unit conversion) directly into engine payloads; `sysml2kit verify`
+  runs bound analyses with unit-aware checking, per-rung timeouts, payload
+  caching, and JUnit XML / Markdown / CSV reports, and writes authoritative
+  results back into the model with provenance. Sibling bindings labeled with
+  `fidelity`/`costSeconds` form a fidelity ladder: `--policy all` reports the
+  cross-rung spread as an error bar, `--policy escalate --budget-s N` spends a
+  compute budget escalating failing and thin-margin `must` requirements up the
+  ladder iteratively, and write-back/pass verdicts follow deterministic ladder
+  rank rather than wall-clock timing.
+- **Mermaid views & NetworkX export**: ownership-tree and requirement-trace
+  diagrams (with `--include-untraced`) plus `MultiDiGraph` export.
+- **MCP server**: twelve workspace-confined tools for AI agents (`sysml2kit mcp
+  serve`), covering authoring (`model_create`, `model_edit`), querying and
+  change-impact analysis (`model_query`), inspection, validation, diffing,
+  export, diagrams, traceability, requirement extraction, multi-fidelity
+  verification, and entry-point library loading (`sysml2kit.libraries`).
+- **API client**: a hand-written HTTP client for the OMG Systems Modeling API
+  with RFC-5988 `Link` pagination, transient retries, branch/query endpoints,
+  and a docker compose harness running the pilot implementation.
 
 ## Install
 
@@ -124,18 +138,20 @@ engine) and [aedl](https://github.com/jman4162/aedl-electromagnetic-design-agent
 
 ## For agents
 
-An MCP server ships behind the `mcp` extra with nine tools: `model_show`,
-`model_validate`, `model_diff`, `model_export`, `model_diagram`,
-`requirements_trace`, `requirements_extract`, `requirements_verify`, `library_load`. Artifacts are
-returned as file paths, not payloads.
+An MCP server ships behind the `mcp` extra with twelve workspace-confined tools:
+`model_create`, `model_edit`, `model_query`, `model_show`, `model_validate`,
+`model_diff`, `model_export`, `model_diagram`, `requirements_trace`,
+`requirements_extract`, `requirements_verify`, and `library_load`. All paths are
+confined to `--workspace` / `SYSML2KIT_WORKSPACE` (default: current directory).
+Artifacts are returned as file paths, not raw payloads.
 
 ```bash
 pip install "sysml2kit[mcp,parse]"
-sysml2kit mcp serve            # stdio; --transport http also supported
+sysml2kit mcp serve --workspace /path/to/project   # stdio; --transport http also supported
 ```
 
 ```json
-{"mcpServers": {"sysml2kit": {"command": "sysml2kit", "args": ["mcp", "serve"]}}}
+{"mcpServers": {"sysml2kit": {"command": "sysml2kit", "args": ["mcp", "serve", "--workspace", "/path/to/project"]}}}
 ```
 
 The CLI covers the same operations for shell use:

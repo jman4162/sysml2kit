@@ -1,5 +1,6 @@
 import json
 
+import pytest
 from typer.testing import CliRunner
 
 from sysml2kit.cli import app
@@ -229,8 +230,12 @@ def test_verify_bad_policy_rejected(tmp_path):
     assert result.exit_code == 2
 
 
+@pytest.mark.parse
 def test_verify_multiple_sysml_files_resolve_typed_bindings(tmp_path, monkeypatch):
-    (tmp_path / "lib.sysml").write_text("package Lib {\n    metadata def verificationBinding;\n}\n")
+    pytest.importorskip("sysmlpy")
+    (tmp_path / "lib.sysml").write_text(
+        "package Lib {\n    metadata def verificationBinding;\n}\n", encoding="utf-8"
+    )
     (tmp_path / "system.sysml").write_text(
         "package System {\n"
         "    part battery;\n"
@@ -247,9 +252,10 @@ def test_verify_multiple_sysml_files_resolve_typed_bindings(tmp_path, monkeypatc
         '        configRef = "cfg.json";\n'
         "    }\n"
         "    dependency verify_1 from RangeAnalysis to Range;\n"
-        "}\n"
+        "}\n",
+        encoding="utf-8",
     )
-    (tmp_path / "cfg.json").write_text("{}")
+    (tmp_path / "cfg.json").write_text("{}", encoding="utf-8")
     result = runner.invoke(
         app,
         [
@@ -264,15 +270,46 @@ def test_verify_multiple_sysml_files_resolve_typed_bindings(tmp_path, monkeypatc
     assert "PASS" in result.output
 
 
-def test_verify_warns_when_no_bindings(tmp_path):
-    (tmp_path / "empty.sysml").write_text("package Empty {\n    part battery;\n}\n")
+@pytest.mark.parse
+def test_verify_warns_and_fails_when_no_bindings_unless_allow_empty(tmp_path):
+    pytest.importorskip("sysmlpy")
+    (tmp_path / "empty.sysml").write_text(
+        "package Empty {\n    part battery;\n}\n", encoding="utf-8"
+    )
     result = runner.invoke(app, ["verify", str(tmp_path / "empty.sysml")])
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "no verificationBinding" in result.output
+
+    allowed = runner.invoke(app, ["verify", str(tmp_path / "empty.sysml"), "--allow-empty"])
+    assert allowed.exit_code == 0
+    assert "no verificationBinding" in allowed.output
+
+
+def test_verify_allow_empty_flag_on_json(tmp_path, vehicle):
+    path = tmp_path / "empty.json"
+    path.write_text(json.dumps(model_to_json(vehicle)), encoding="utf-8")
+    assert runner.invoke(app, ["verify", str(path)]).exit_code == 1
+    assert runner.invoke(app, ["verify", str(path), "--allow-empty"]).exit_code == 0
+
+
+def test_verify_report_formats(tmp_path, monkeypatch):
+    path = bound_model_file(tmp_path)
+    eng = engine_arg(tmp_path, monkeypatch)
+    for fmt, needle in [
+        ("junit", "<testsuite"),
+        ("markdown", "## Verification Report"),
+        ("csv", "requirement_id"),
+    ]:
+        out = tmp_path / f"report.{fmt}"
+        result = runner.invoke(
+            app, ["verify", str(path), "--engine", eng, "--report", str(out), "--format", fmt]
+        )
+        assert result.exit_code == 0, result.output
+        assert needle in out.read_text(encoding="utf-8")
 
 
 def test_verify_rejects_mixed_multi_file(tmp_path, monkeypatch):
     path = bound_model_file(tmp_path)
-    (tmp_path / "lib.sysml").write_text("package Lib {}\n")
+    (tmp_path / "lib.sysml").write_text("package Lib {}\n", encoding="utf-8")
     result = runner.invoke(app, ["verify", str(path), str(tmp_path / "lib.sysml")])
     assert result.exit_code == 2

@@ -79,7 +79,52 @@ def test_errors_sort_first(vehicle: Model):
 
 
 def test_rule_registry_is_complete():
-    assert set(RULES) == {f"S2K00{n}" for n in range(1, 10)} | {"S2K010"}
+    assert set(RULES) == {f"S2K00{n}" for n in range(1, 10)} | {"S2K010", "S2K011", "S2K012"}
+
+
+def test_s2k004_allocate_target_kind(vehicle: Model):
+    pkg = vehicle.find(name="Vehicle")[0]
+    r1 = vehicle.find(name="Range")[0]
+    r2 = vehicle.find(name="BatteryMass")[0]
+    builder.allocate(vehicle, source=r1, target=r2, owner=pkg)
+    assert "S2K004" in ids(validate(vehicle))
+
+
+def test_s2k006_attribute_definition_unit(vehicle: Model):
+    pkg = vehicle.find(name="Vehicle")[0]
+    builder.attr_def(vehicle, "WeirdUnit", owner=pkg, unit="blorps")
+    assert "S2K006" in ids(validate(vehicle))
+
+
+def test_s2k011_malformed_metric_key(vehicle: Model):
+    pkg = vehicle.find(name="Vehicle")[0]
+    req = builder.req(vehicle, "REQ-BAD", "BadMetric", owner=pkg)
+    builder.attr(vehicle, "metricKey", "foo", owner=req)
+    builder.attr(vehicle, "threshold", True, owner=req)
+    builder.attr(vehicle, "op", "~=", owner=req)
+    builder.attr(vehicle, "severity", "critical", owner=req)
+    issues = [i for i in validate(vehicle) if i.rule_id == "S2K011"]
+    assert len(issues) >= 3
+
+
+def test_s2k012_malformed_verification_binding(vehicle: Model):
+    battery = vehicle.find(name="battery")[0]
+    builder.metadata(vehicle, battery, {"costSeconds": -5}, name="verificationBinding")
+    issues = [i for i in validate(vehicle) if i.rule_id == "S2K012"]
+    assert len(issues) == 3  # wrong target kind + missing engine + negative cost
+
+
+def test_validate_filtering_and_sarif(vehicle: Model):
+    from sysml2kit.validation import to_sarif
+
+    pkg = builder.pkg(vehicle, "EmptyPkg")
+    assert pkg is not None
+    assert "S2K008" in ids(validate(vehicle))
+    assert "S2K008" not in ids(validate(vehicle, ignore={"S2K008"}))
+    assert ids(validate(vehicle, rules={"S2K008"})) == {"S2K008"}
+    sarif = to_sarif(validate(vehicle), model_uri="vehicle.json")
+    assert sarif["version"] == "2.1.0"
+    assert sarif["runs"][0]["tool"]["driver"]["name"] == "sysml2kit"
 
 
 def test_s2k010_duplicate_fidelity_labels(vehicle: Model):

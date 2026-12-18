@@ -7,11 +7,13 @@ Rules are registered in a module-level table and identified as ``S2K0NN``.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
+import sysml2kit
+from sysml2kit.model.analysis import AnalysisCaseUsage, VerificationCaseUsage
 from sysml2kit.model.base import Element, OpaqueElement, Relationship
 from sysml2kit.model.container import Model
 from sysml2kit.model.metadata import MetadataUsage
@@ -22,11 +24,23 @@ from sysml2kit.model.relations import (
     VerifyRelationship,
 )
 from sysml2kit.model.requirements import RequirementUsage
-from sysml2kit.model.structure import AttributeUsage, Package
+from sysml2kit.model.structure import (
+    AttributeDefinition,
+    AttributeUsage,
+    Package,
+    PartDefinition,
+    PartUsage,
+    PortDefinition,
+    PortUsage,
+)
 from sysml2kit.units import is_valid_unit
 
 Severity = Literal["error", "warning", "info"]
 _ORDER: dict[Severity, int] = {"error": 0, "warning": 1, "info": 2}
+_SARIF_LEVEL: dict[Severity, str] = {"error": "error", "warning": "warning", "info": "note"}
+_VALID_OPS = frozenset({">=", "<=", "==", ">", "<"})
+_VALID_SEVERITIES = frozenset({"must", "should", "nice"})
+_STRUCTURAL_TARGETS = (PartUsage, PartDefinition, PortUsage, PortDefinition, Package)
 
 
 @dataclass(frozen=True)
@@ -53,10 +67,64 @@ def rule(rule_id: str) -> Callable[[Rule], Rule]:
     return register
 
 
-def validate(model: Model) -> list[ValidationIssue]:
-    """Run every rule; issues come back sorted errors-first."""
-    issues = [issue for fn in RULES.values() for issue in fn(model)]
+def validate(
+    model: Model,
+    *,
+    rules: Collection[str] | None = None,
+    ignore: Collection[str] | None = None,
+) -> list[ValidationIssue]:
+    """Run selected rules (all by default); issues return sorted errors-first."""
+    selected = set(RULES) if rules is None else (set(rules) & set(RULES))
+    if ignore is not None:
+        selected -= set(ignore)
+    issues = [issue for rid, fn in RULES.items() if rid in selected for issue in fn(model)]
     return sorted(issues, key=lambda i: (_ORDER[i.severity], i.rule_id))
+
+
+def to_sarif(issues: list[ValidationIssue], *, model_uri: str = "model") -> dict[str, Any]:
+    """Format validation issues as a SARIF 2.1.0 log for CI code scanning."""
+    rules_meta = [
+        {
+            "id": rid,
+            "shortDescription": {"text": (fn.__doc__ or rid).strip().splitlines()[0]},
+        }
+        for rid, fn in sorted(RULES.items())
+    ]
+    results = [
+        {
+            "ruleId": issue.rule_id,
+            "level": _SARIF_LEVEL[issue.severity],
+            "message": {"text": issue.message},
+            "locations": [
+                {
+                    "physicalLocation": {"artifactLocation": {"uri": model_uri}},
+                    **(
+                        {"logicalLocations": [{"fullyQualifiedName": str(issue.element_id)}]}
+                        if issue.element_id is not None
+                        else {}
+                    ),
+                }
+            ],
+        }
+        for issue in issues
+    ]
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "sysml2kit",
+                        "version": sysml2kit.__version__,
+                        "informationUri": "https://jman4162.github.io/sysml2kit/",
+                        "rules": rules_meta,
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
 
 
 @rule("S2K001")
@@ -102,21 +170,19 @@ def sibling_name_clash(model: Model) -> Iterator[ValidationIssue]:
 @rule("S2K004")
 def relationship_endpoint_kinds(model: Model) -> Iterator[ValidationIssue]:
     """error: a traceability relationship points at the wrong element kind."""
-    expectations: list[tuple[type[Relationship], str, bool]] = [
-        (SatisfyRelationship, "target", True),
-        (VerifyRelationship, "target", True),
-        (DeriveRelationship, "source", True),
-        (DeriveRelationship, "target", True),
-        (AllocateRelationship, "source", False),
+    req_expectations: list[tuple[type[Relationship], str]] = [
+        (SatisfyRelationship, "target"),
+        (VerifyRelationship, "target"),
+        (DeriveRelationship, "source"),
+        (DeriveRelationship, "target"),
     ]
-    for kind, end, must_be_requirement in expectations:
+    for kind, end in req_expectations:
         for rel in model.relationships(kind=kind):
             ref = getattr(rel, end)
             if ref.target not in model.elements:
                 continue  # S2K001 reports it
             element = model.resolve(ref)
-            is_req = isinstance(element, RequirementUsage)
-            if must_be_requirement and not is_req:
+            if not isinstance(element, RequirementUsage):
                 yield ValidationIssue(
                     "S2K004",
                     "error",
@@ -124,6 +190,18 @@ def relationship_endpoint_kinds(model: Model) -> Iterator[ValidationIssue]:
                     f"{type(rel).__name__} {end} must be a requirement, "
                     f"got {type(element).__name__} '{element.label}'",
                 )
+    for rel in model.relationships(kind=AllocateRelationship):
+        if rel.target.target not in model.elements:
+            continue  # S2K001 reports it
+        target_el = model.resolve(rel.target)
+        if not isinstance(target_el, _STRUCTURAL_TARGETS):
+            yield ValidationIssue(
+                "S2K004",
+                "error",
+                rel.element_id,
+                f"AllocateRelationship target must be a part/port/package, "
+                f"got {type(target_el).__name__} '{target_el.label}'",
+            )
 
 
 @rule("S2K005")
@@ -142,7 +220,7 @@ def unresolvable_definition(model: Model) -> Iterator[ValidationIssue]:
 
 @rule("S2K006")
 def unparseable_units(model: Model) -> Iterator[ValidationIssue]:
-    """warning: an attribute value carries a unit string pint cannot parse."""
+    """warning: an attribute value or attribute definition carries a unit pint cannot parse."""
     for el in model.iter_elements(kind=AttributeUsage):
         assert isinstance(el, AttributeUsage)
         if el.value is not None and el.value.unit and not is_valid_unit(el.value.unit):
@@ -151,6 +229,15 @@ def unparseable_units(model: Model) -> Iterator[ValidationIssue]:
                 "warning",
                 el.element_id,
                 f"attribute '{el.label}' has unparseable unit '{el.value.unit}'",
+            )
+    for el in model.iter_elements(kind=AttributeDefinition):
+        assert isinstance(el, AttributeDefinition)
+        if el.unit and not is_valid_unit(el.unit):
+            yield ValidationIssue(
+                "S2K006",
+                "warning",
+                el.element_id,
+                f"attribute definition '{el.label}' has unparseable unit '{el.unit}'",
             )
 
 
@@ -190,11 +277,11 @@ def opaque_share(model: Model) -> Iterator[ValidationIssue]:
 @rule("S2K010")
 def fidelity_ladder_shape(model: Model) -> Iterator[ValidationIssue]:
     """error: two bindings on one analysis share a fidelity label; warning: mixed labeling."""
+    from sysml2kit.verify.binding import is_binding
+
     per_analysis: dict[UUID, list[str | None]] = {}
     for el in model.iter_elements(kind=MetadataUsage):
         assert isinstance(el, MetadataUsage)
-        from sysml2kit.verify.binding import is_binding
-
         if not is_binding(model, el) or el.annotated is None:
             continue
         label = el.values.get("fidelity")
@@ -219,4 +306,112 @@ def fidelity_ladder_shape(model: Model) -> Iterator[ValidationIssue]:
                 "warning",
                 analysis_id,
                 "some sibling bindings declare a fidelity label and some do not",
+            )
+
+
+@rule("S2K011")
+def metric_key_convention(model: Model) -> Iterator[ValidationIssue]:
+    """error/warning: malformed metricKey requirement attributes."""
+    for req in model.iter_elements(kind=RequirementUsage):
+        assert isinstance(req, RequirementUsage)
+        attrs = {
+            child.declared_name: child
+            for child in model.owned_by(req)
+            if isinstance(child, AttributeUsage) and child.declared_name
+        }
+        metric = attrs.get("metricKey")
+        if metric is None:
+            continue
+        if (
+            metric.value is None
+            or not isinstance(metric.value.value, str)
+            or not metric.value.value
+        ):
+            yield ValidationIssue(
+                "S2K011",
+                "error",
+                req.element_id,
+                f"requirement '{req.label}' has non-string or empty metricKey",
+            )
+            continue
+        threshold = attrs.get("threshold")
+        op_attr = attrs.get("op")
+        if threshold is not None and threshold.value is not None:
+            val = threshold.value.value
+            if isinstance(val, bool) or not isinstance(val, int | float):
+                yield ValidationIssue(
+                    "S2K011",
+                    "error",
+                    req.element_id,
+                    f"requirement '{req.label}' threshold must be numeric, got {val!r}",
+                )
+        if (
+            op_attr is not None
+            and op_attr.value is not None
+            and op_attr.value.value not in _VALID_OPS
+        ):
+            yield ValidationIssue(
+                "S2K011",
+                "error",
+                req.element_id,
+                f"requirement '{req.label}' has invalid op {op_attr.value.value!r}",
+            )
+        if (threshold is None) != (op_attr is None):
+            yield ValidationIssue(
+                "S2K011",
+                "warning",
+                req.element_id,
+                f"requirement '{req.label}' declares metricKey with incomplete threshold/op pair",
+            )
+        sev_attr = attrs.get("severity")
+        if (
+            sev_attr is not None
+            and sev_attr.value is not None
+            and sev_attr.value.value not in _VALID_SEVERITIES
+        ):
+            yield ValidationIssue(
+                "S2K011",
+                "warning",
+                req.element_id,
+                f"requirement '{req.label}' has unrecognized severity {sev_attr.value.value!r}",
+            )
+
+
+@rule("S2K012")
+def verification_binding_shape(model: Model) -> Iterator[ValidationIssue]:
+    """error: malformed verificationBinding metadata."""
+    from sysml2kit.verify.binding import is_binding
+
+    for el in model.iter_elements(kind=MetadataUsage):
+        assert isinstance(el, MetadataUsage)
+        if not is_binding(model, el):
+            continue
+        if el.annotated is None:
+            yield ValidationIssue(
+                "S2K012", "error", el.element_id, f"binding '{el.label}' annotates nothing"
+            )
+        elif el.annotated.target in model.elements:
+            target = model.resolve(el.annotated)
+            if not isinstance(target, AnalysisCaseUsage | VerificationCaseUsage):
+                yield ValidationIssue(
+                    "S2K012",
+                    "error",
+                    el.element_id,
+                    f"binding '{el.label}' annotates {type(target).__name__}, "
+                    "expected AnalysisCaseUsage or VerificationCaseUsage",
+                )
+        engine = el.values.get("engine")
+        if not isinstance(engine, str) or not engine:
+            yield ValidationIssue(
+                "S2K012", "error", el.element_id, f"binding '{el.label}' names no engine"
+            )
+        cost = el.values.get("costSeconds")
+        if cost is not None and (
+            isinstance(cost, bool) or not isinstance(cost, int | float) or cost < 0
+        ):
+            yield ValidationIssue(
+                "S2K012",
+                "error",
+                el.element_id,
+                f"binding '{el.label}' has invalid costSeconds {cost!r}",
             )

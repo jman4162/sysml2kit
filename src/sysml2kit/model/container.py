@@ -9,12 +9,33 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator, Sequence
+from typing import Any, TypeVar
 from uuid import UUID
 
-from sysml2kit.model.base import Element, Ref, Relationship
+from sysml2kit.model.base import Element, OpaqueElement, Ref, Relationship
 
 #: Namespace for stable UUIDv5 ids derived from qualified names.
 STABLE_ID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_DNS, "sysml2kit")
+
+_E = TypeVar("_E", bound=Element)
+
+
+def _remap_raw_ids(value: Any, str_map: dict[str, str]) -> Any:
+    """Recursively remap ``@id`` references inside an opaque raw JSON record."""
+    if isinstance(value, dict):
+        if set(value) == {"@id"} and isinstance(value["@id"], str):
+            mapped = str_map.get(value["@id"])
+            return {"@id": mapped if mapped is not None else value["@id"]}
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if k == "@id" and isinstance(v, str):
+                out[k] = str_map.get(v, v)
+            else:
+                out[k] = _remap_raw_ids(v, str_map)
+        return out
+    if isinstance(value, list):
+        return [_remap_raw_ids(item, str_map) for item in value]
+    return value
 
 
 class Model:
@@ -27,21 +48,53 @@ class Model:
         self.roots: list[UUID] = []
 
     # ------------------------------------------------------------- mutation
-    def add(self, element: Element, owner: Element | UUID | None = None) -> Element:
+    def add(self, element: _E, owner: Element | UUID | None = None) -> _E:
         """Register an element, optionally under an owner already in the model."""
         eid = element.element_id
         if eid in self.elements:
             raise ValueError(f"duplicate element id {eid}")
-        self.elements[eid] = element
-        if owner is None:
-            self.roots.append(eid)
-        else:
+        oid: UUID | None = None
+        if owner is not None:
             oid = owner if isinstance(owner, UUID) else owner.element_id
+            if oid == eid:
+                raise ValueError(f"element {eid} cannot own itself")
             if oid not in self.elements:
                 raise KeyError(f"owner {oid} is not in the model")
+        self.elements[eid] = element
+        if oid is None:
+            self.roots.append(eid)
+        else:
             self.owner[eid] = oid
             self.owned.setdefault(oid, []).append(eid)
         return element
+
+    def reparent(self, element: Element | UUID, new_owner: Element | UUID | None) -> None:
+        """Move an element under a new owner (or to roots when ``new_owner`` is None)."""
+        eid = element if isinstance(element, UUID) else element.element_id
+        if eid not in self.elements:
+            raise KeyError(f"element {eid} is not in the model")
+        new_oid: UUID | None = None
+        if new_owner is not None:
+            new_oid = new_owner if isinstance(new_owner, UUID) else new_owner.element_id
+            if new_oid not in self.elements:
+                raise KeyError(f"owner {new_oid} is not in the model")
+            # Reject cycles: new_owner cannot be eid or any descendant of eid.
+            cursor: UUID | None = new_oid
+            while cursor is not None:
+                if cursor == eid:
+                    raise ValueError(f"reparenting {eid} under {new_oid} would create a cycle")
+                cursor = self.owner.get(cursor)
+        old_oid = self.owner.pop(eid, None)
+        if old_oid is None:
+            if eid in self.roots:
+                self.roots.remove(eid)
+        elif eid in self.owned.get(old_oid, []):
+            self.owned[old_oid].remove(eid)
+        if new_oid is None:
+            self.roots.append(eid)
+        else:
+            self.owner[eid] = new_oid
+            self.owned.setdefault(new_oid, []).append(eid)
 
     def remove(self, element: Element | UUID) -> None:
         """Remove an element and reparent nothing: its owned elements become roots."""
@@ -83,8 +136,12 @@ class Model:
         """
         eid = element if isinstance(element, UUID) else element.element_id
         parts: list[str] = []
+        seen: set[UUID] = set()
         current: UUID | None = eid
         while current is not None:
+            if current in seen:
+                raise ValueError(f"ownership cycle detected involving {current}")
+            seen.add(current)
             el = self.elements[current]
             parts.append(el.declared_name or self._positional_name(current))
             current = self.owner.get(current)
@@ -135,8 +192,12 @@ class Model:
 
     def _walk(self) -> Iterator[UUID]:
         stack = list(reversed(self.roots))
+        seen: set[UUID] = set()
         while stack:
             eid = stack.pop()
+            if eid in seen:
+                continue
+            seen.add(eid)
             yield eid
             stack.extend(reversed(self.owned.get(eid, [])))
 
@@ -187,9 +248,10 @@ class Model:
     def assign_stable_ids(self) -> dict[UUID, UUID]:
         """Rewrite every element id as a UUIDv5 hash of its qualified name.
 
-        Returns the old-to-new id mapping. Refs, ownership maps, and roots are
-        remapped in place. Run this before committing generated interchange
-        files so regeneration produces stable diffs.
+        Returns the old-to-new id mapping. Element ids, refs, opaque raw
+        records, ownership maps, and roots are updated in place so existing
+        element handles stay valid. Run this before committing generated
+        interchange files so regeneration produces stable diffs.
         """
         mapping = {
             eid: uuid.uuid5(STABLE_ID_NAMESPACE, self.qualified_name(eid)) for eid in self.elements
@@ -199,28 +261,34 @@ class Model:
                 "duplicate qualified names; stable ids need unique name paths "
                 "(rename the clashing siblings, see validation rule S2K003)"
             )
+        str_map = {str(old): str(new) for old, new in mapping.items()}
         new_elements: dict[UUID, Element] = {}
         for eid, el in self.elements.items():
-            updates: dict[str, object] = {"element_id": mapping[eid]}
-            for field, ref in self._refs_of(el):
+            el.element_id = mapping[eid]
+            for field in type(el).model_fields:
+                if field == "element_id":
+                    continue
                 value = getattr(el, field)
                 if isinstance(value, Ref):
-                    updates[field] = Ref(target=mapping.get(ref.target, ref.target))
-            for field in type(el).model_fields:
-                value = getattr(el, field)
-                if (
+                    setattr(el, field, Ref(target=mapping.get(value.target, value.target)))
+                elif (
                     isinstance(value, Sequence)
                     and not isinstance(value, str | bytes)
                     and any(isinstance(item, Ref) for item in value)
                 ):
-                    updates[field] = [
-                        Ref(target=mapping.get(item.target, item.target))
-                        if isinstance(item, Ref)
-                        else item
-                        for item in value
-                    ]
-            new_el = el.model_copy(update=updates)
-            new_elements[new_el.element_id] = new_el
+                    setattr(
+                        el,
+                        field,
+                        [
+                            Ref(target=mapping.get(item.target, item.target))
+                            if isinstance(item, Ref)
+                            else item
+                            for item in value
+                        ],
+                    )
+            if isinstance(el, OpaqueElement) and el.raw:
+                el.raw = _remap_raw_ids(el.raw, str_map)
+            new_elements[el.element_id] = el
         self.elements = new_elements
         self.owner = {mapping[k]: mapping[v] for k, v in self.owner.items()}
         self.owned = {mapping[k]: [mapping[c] for c in v] for k, v in self.owned.items()}

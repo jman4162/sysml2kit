@@ -9,29 +9,40 @@ which rungs execute:
   error bar.
 - ``cheapest``: only the lowest-cost rung of each analysis runs.
 - ``escalate``: cheapest rungs run first, then the remaining ``budget_s``
-  is spent escalating the requirements with the thinnest margins to the
-  next rung, thinnest first.
+  is spent escalating failing and thinnest-margin ``must`` requirements up
+  the fidelity ladder iteratively, re-ranking after each rung.
 
-Engine exceptions are captured per rung, never raised. ``apply_results``
-writes the highest-fidelity verdict per requirement back into the model
-with provenance, idempotently.
+Engine metrics may be plain numbers (interpreted in the requirement's units)
+or unit-annotated ``{"value": ..., "unit": ...}`` / ``(value, unit)`` pairs,
+which are converted to the requirement's threshold unit via ``sysml2kit.units``.
+
+Engine exceptions and optional per-rung timeouts are captured per rung, never
+raised. ``apply_results`` writes the highest-fidelity (by ladder rank, never
+wall-clock jitter) verdict per requirement back into the model with provenance,
+idempotently.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from pathlib import Path
 from time import perf_counter
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import sysml2kit
 from sysml2kit.interop.requirements import Op, RequirementSpec, Severity, extract_requirements
 from sysml2kit.model import builder
 from sysml2kit.model.container import Model
 from sysml2kit.model.metadata import MetadataUsage
+from sysml2kit.model.requirements import RequirementUsage
+from sysml2kit.units import convert
 from sysml2kit.verify.binding import VerificationBinding, build_payload, extract_bindings
 from sysml2kit.verify.engines import EngineRegistry
 
@@ -51,9 +62,12 @@ class AnalysisResult(BaseModel):
     key: str
     fidelity: str | None = None
     config_ref: str | None = None
-    metrics: dict[str, float | int | str | bool | None] = {}
+    metrics: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
     measured_s: float | None = None
+    declared_cost_s: float = 0.0
+    rung_index: int = 0
+    cached: bool = False
 
 
 class RequirementVerdict(BaseModel):
@@ -72,8 +86,11 @@ class RequirementVerdict(BaseModel):
     status: Literal["pass", "fail", "unknown"]
     severity: Severity = "must"
     cost_s: float | None = None
+    declared_cost_s: float | None = None
+    rung_index: int = 0
     escalated_from: str | None = None
     spread: float | None = None
+    note: str | None = None
 
 
 class VerificationRun(BaseModel):
@@ -84,17 +101,23 @@ class VerificationRun(BaseModel):
     sysml2kit_version: str = sysml2kit.__version__
     policy: Policy = "all"
     budget_s: float | None = None
-    engine_versions: dict[str, str] = {}
-    seconds_by_fidelity: dict[str, float] = {}
-    analyses: list[AnalysisResult] = []
-    requirements: list[RequirementVerdict] = []
+    engine_versions: dict[str, str] = Field(default_factory=dict)
+    seconds_by_fidelity: dict[str, float] = Field(default_factory=dict)
+    analyses: list[AnalysisResult] = Field(default_factory=list)
+    requirements: list[RequirementVerdict] = Field(default_factory=list)
+
+    @property
+    def authoritative_verdicts(self) -> dict[str, RequirementVerdict]:
+        """Highest-fidelity executed verdict per requirement id (by ladder rank)."""
+        return _authoritative_verdicts(self)
 
     @property
     def passed(self) -> bool:
-        """True when no executed rung errored and every must-verdict passes."""
+        """True when no executed rung errored and every authoritative must-verdict passes."""
         if any(a.error for a in self.analyses):
             return False
-        return all(v.status == "pass" for v in self.requirements if v.severity == "must")
+        authoritative = _authoritative_verdicts(self)
+        return all(v.status == "pass" for v in authoritative.values() if v.severity == "must")
 
 
 def _margin(op: Op, threshold: float, actual: float) -> float:
@@ -115,6 +138,39 @@ def _check(op: Op, threshold: float, actual: float) -> bool:
     }[op]
 
 
+def _extract_numeric_metric(raw: Any, target_unit: str | None) -> tuple[float | None, str | None]:
+    """Extract numeric value and convert units when metric carries an explicit unit."""
+    if isinstance(raw, bool):
+        return None, None
+    metric_unit: str | None = None
+    numeric: float | None = None
+    if isinstance(raw, int | float):
+        numeric = float(raw)
+    elif isinstance(raw, dict) and "value" in raw:
+        val = raw["value"]
+        if not isinstance(val, bool) and isinstance(val, int | float):
+            numeric = float(val)
+            raw_unit = raw.get("unit")
+            metric_unit = str(raw_unit) if raw_unit is not None else None
+    elif (
+        isinstance(raw, tuple | list)
+        and len(raw) == 2
+        and not isinstance(raw[0], bool)
+        and isinstance(raw[0], int | float)
+        and isinstance(raw[1], str)
+    ):
+        numeric = float(raw[0])
+        metric_unit = raw[1]
+    if numeric is None:
+        return None, None
+    if metric_unit and target_unit and metric_unit != target_unit:
+        try:
+            return convert(numeric, metric_unit, target_unit), None
+        except ValueError as exc:
+            return None, f"unit mismatch ({metric_unit} -> {target_unit}): {exc}"
+    return numeric, None
+
+
 def _verdict(spec: RequirementSpec, result: AnalysisResult) -> RequirementVerdict:
     base = RequirementVerdict(
         requirement_id=spec.id,
@@ -128,13 +184,16 @@ def _verdict(spec: RequirementSpec, result: AnalysisResult) -> RequirementVerdic
         severity=spec.severity,
         status="unknown",
         cost_s=result.measured_s,
+        declared_cost_s=result.declared_cost_s,
+        rung_index=result.rung_index,
     )
     if spec.op is None or spec.value is None or result.error is not None:
         return base
-    actual = result.metrics.get(spec.metric_key)
-    if not isinstance(actual, int | float) or isinstance(actual, bool):
+    if spec.metric_key not in result.metrics:
         return base
-    actual_f = float(actual)
+    actual_f, note = _extract_numeric_metric(result.metrics[spec.metric_key], spec.units)
+    if actual_f is None:
+        return base.model_copy(update={"note": note}) if note else base
     return base.model_copy(
         update={
             "actual": actual_f,
@@ -152,6 +211,17 @@ def _fidelity_label(item: VerificationBinding | AnalysisResult) -> str:
     return item.fidelity or item.engine
 
 
+def _escalation_priority(verdict: RequirementVerdict) -> tuple[int, float]:
+    """Rank failing must-requirements ahead of passing ones; handle zero thresholds."""
+    if verdict.margin is None:
+        return (2, float("inf"))
+    scale = abs(verdict.threshold) if verdict.threshold not in (None, 0) else 1.0
+    normalized = abs(verdict.margin) / scale
+    # Failing (margin < 0 or status == 'fail') always gets priority tier 0.
+    tier = 0 if verdict.status == "fail" else 1
+    return (tier, normalized)
+
+
 def run_verification(
     model: Model,
     *,
@@ -162,13 +232,20 @@ def run_verification(
     policy: Policy = "all",
     budget_s: float | None = None,
     fidelities: Sequence[str] | None = None,
+    timeout_s: float | None = None,
+    cache: dict[str, dict[str, Any]] | None = None,
 ) -> VerificationRun:
     """Execute bound analyses per the policy and check their requirements.
 
     ``analyses`` filters bindings by analysis qualified name; ``fidelities``
     by rung label. ``timestamp`` is caller-supplied so the library stays
-    deterministic.
+    deterministic. ``timeout_s`` bounds individual engine invocations; ``cache``
+    reuses results keyed by engine name, version, and canonical payload hash.
     """
+    if budget_s is not None and budget_s < 0:
+        raise ValueError(f"budget_s must be non-negative, got {budget_s}")
+    if timeout_s is not None and timeout_s <= 0:
+        raise ValueError(f"timeout_s must be positive, got {timeout_s}")
     if registry is None:
         registry = EngineRegistry.discover()
     base_dir = model_path.parent if model_path is not None else Path.cwd()
@@ -184,8 +261,11 @@ def run_verification(
     ladder: dict[str, list[VerificationBinding]] = {}
     for binding in bindings:
         ladder.setdefault(binding.analysis, []).append(binding)
+    rung_ranks: dict[str, int] = {}
     for rungs in ladder.values():
         rungs.sort(key=_cost_order)
+        for idx, rung in enumerate(rungs):
+            rung_ranks[rung.key] = idx
 
     specs = extract_requirements(model)
     run = VerificationRun(
@@ -196,13 +276,42 @@ def run_verification(
     )
 
     if policy == "all":
-        _execute([rung for rungs in ladder.values() for rung in rungs], registry, base_dir, run)
+        _execute(
+            [rung for rungs in ladder.values() for rung in rungs],
+            model,
+            registry,
+            base_dir,
+            run,
+            rung_ranks,
+            timeout_s=timeout_s,
+            cache=cache,
+        )
         run.requirements = _verdicts_for(specs, run.analyses, {})
     elif policy == "cheapest":
-        _execute([rungs[0] for rungs in ladder.values() if rungs], registry, base_dir, run)
+        _execute(
+            [rungs[0] for rungs in ladder.values() if rungs],
+            model,
+            registry,
+            base_dir,
+            run,
+            rung_ranks,
+            timeout_s=timeout_s,
+            cache=cache,
+        )
         run.requirements = _verdicts_for(specs, run.analyses, {})
     else:
-        _run_escalation(ladder, specs, registry, base_dir, run, budget_s)
+        _run_escalation(
+            ladder,
+            rung_ranks,
+            specs,
+            model,
+            registry,
+            base_dir,
+            run,
+            budget_s,
+            timeout_s=timeout_s,
+            cache=cache,
+        )
 
     _annotate_spread(run.requirements)
     return run
@@ -210,13 +319,27 @@ def run_verification(
 
 def _execute(
     bindings: Sequence[VerificationBinding],
+    model: Model,
     registry: EngineRegistry,
     base_dir: Path,
     run: VerificationRun,
+    rung_ranks: dict[str, int],
+    *,
+    timeout_s: float | None = None,
+    cache: dict[str, dict[str, Any]] | None = None,
 ) -> list[AnalysisResult]:
     executed: list[AnalysisResult] = []
     for binding in bindings:
-        result = _run_binding(binding, registry, base_dir, run.engine_versions)
+        result = _run_binding(
+            binding,
+            model,
+            registry,
+            base_dir,
+            run.engine_versions,
+            rung_index=rung_ranks.get(binding.key, 0),
+            timeout_s=timeout_s,
+            cache=cache,
+        )
         run.analyses.append(result)
         executed.append(result)
         if result.measured_s is not None:
@@ -246,48 +369,78 @@ def _verdicts_for(
 
 def _run_escalation(
     ladder: dict[str, list[VerificationBinding]],
+    rung_ranks: dict[str, int],
     specs: Sequence[RequirementSpec],
+    model: Model,
     registry: EngineRegistry,
     base_dir: Path,
     run: VerificationRun,
     budget_s: float | None,
+    *,
+    timeout_s: float | None = None,
+    cache: dict[str, dict[str, Any]] | None = None,
 ) -> None:
-    first_pass = _execute([rungs[0] for rungs in ladder.values() if rungs], registry, base_dir, run)
+    first_pass = _execute(
+        [rungs[0] for rungs in ladder.values() if rungs],
+        model,
+        registry,
+        base_dir,
+        run,
+        rung_ranks,
+        timeout_s=timeout_s,
+        cache=cache,
+    )
     base_fidelity = {r.analysis: _fidelity_label(r) for r in first_pass}
-    first_verdicts = _verdicts_for(specs, first_pass, {})
-
     spent = sum(r.measured_s or 0.0 for r in first_pass)
     remaining = None if budget_s is None else budget_s - spent
-
-    def thinness(verdict: RequirementVerdict) -> float:
-        if verdict.margin is None or verdict.threshold in (None, 0):
-            return float("inf")
-        assert verdict.threshold is not None
-        return abs(verdict.margin) / abs(verdict.threshold)
-
-    candidates = sorted(
-        (v for v in first_verdicts if v.severity == "must" and v.margin is not None),
-        key=thinness,
-    )
     executed_keys = {r.key for r in run.analyses}
-    for verdict in candidates:
-        rungs = ladder.get(verdict.analysis, [])
-        next_rungs = [r for r in rungs if r.key not in executed_keys]
-        if not next_rungs:
-            continue
-        rung = next_rungs[0]
-        declared = rung.cost_s if rung.cost_s is not None else 0.0
-        if remaining is not None and declared > remaining:
-            logger.info(
-                "budget exhausted; not escalating %s to %s",
-                verdict.requirement_id,
-                _fidelity_label(rung),
+
+    # Iteratively escalate the highest-priority must requirement to the next
+    # unexecuted rung on its analysis until no affordable rungs remain.
+    while True:
+        current_verdicts = _verdicts_for(specs, run.analyses, base_fidelity)
+        latest_by_req: dict[str, RequirementVerdict] = {}
+        for v in current_verdicts:
+            prev = latest_by_req.get(v.requirement_id)
+            if prev is None or v.rung_index >= prev.rung_index:
+                latest_by_req[v.requirement_id] = v
+
+        candidates = sorted(
+            (v for v in latest_by_req.values() if v.severity == "must" and v.margin is not None),
+            key=_escalation_priority,
+        )
+        escalated_this_round = False
+        for verdict in candidates:
+            rungs = ladder.get(verdict.analysis, [])
+            next_rungs = [r for r in rungs if r.key not in executed_keys]
+            if not next_rungs:
+                continue
+            rung = next_rungs[0]
+            declared = rung.cost_s if rung.cost_s is not None else 0.0
+            if remaining is not None and declared > remaining:
+                logger.info(
+                    "budget exhausted; not escalating %s to %s",
+                    verdict.requirement_id,
+                    _fidelity_label(rung),
+                )
+                continue
+            (result,) = _execute(
+                [rung],
+                model,
+                registry,
+                base_dir,
+                run,
+                rung_ranks,
+                timeout_s=timeout_s,
+                cache=cache,
             )
-            continue
-        (result,) = _execute([rung], registry, base_dir, run)
-        executed_keys.add(result.key)
-        if remaining is not None:
-            remaining -= result.measured_s or 0.0
+            executed_keys.add(result.key)
+            if remaining is not None:
+                remaining -= result.measured_s or 0.0
+            escalated_this_round = True
+            break
+        if not escalated_this_round:
+            break
 
     run.requirements = _verdicts_for(specs, run.analyses, base_fidelity)
 
@@ -307,18 +460,64 @@ def _annotate_spread(verdicts: list[RequirementVerdict]) -> None:
             verdicts[index] = verdict.model_copy(update={"spread": spread})
 
 
+def _cache_key(engine_name: str, version: str, payload: dict[str, Any]) -> str:
+    blob = json.dumps(
+        {"engine": engine_name, "version": version, "payload": payload},
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _invoke_with_timeout(engine: Any, payload: dict[str, Any], timeout_s: float | None) -> Any:
+    if timeout_s is None:
+        return engine(payload)
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(engine, payload)
+    try:
+        return future.result(timeout=timeout_s)
+    except FuturesTimeoutError as exc:
+        future.cancel()
+        raise TimeoutError(f"engine timed out after {timeout_s:g}s") from exc
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def _run_binding(
     binding: VerificationBinding,
+    model: Model,
     registry: EngineRegistry,
     base_dir: Path,
     engine_versions: dict[str, str],
+    *,
+    rung_index: int = 0,
+    timeout_s: float | None = None,
+    cache: dict[str, dict[str, Any]] | None = None,
 ) -> AnalysisResult:
+    declared_cost = _cost_order(binding)
     start = perf_counter()
     try:
         engine = registry.get(binding.engine)
-        engine_versions.setdefault(binding.engine, registry.version_of(binding.engine))
-        payload = build_payload(binding, base_dir)
-        metrics = dict(engine(payload))
+        version = registry.version_of(binding.engine)
+        engine_versions.setdefault(binding.engine, version)
+        payload = build_payload(binding, base_dir, model=model)
+        ckey = _cache_key(binding.engine, version, payload) if cache is not None else None
+        if cache is not None and ckey is not None and ckey in cache:
+            return AnalysisResult(
+                analysis=binding.analysis,
+                engine=binding.engine,
+                key=binding.key,
+                fidelity=binding.fidelity,
+                config_ref=binding.config_ref,
+                metrics=dict(cache[ckey]),
+                measured_s=perf_counter() - start,
+                declared_cost_s=declared_cost,
+                rung_index=rung_index,
+                cached=True,
+            )
+        metrics = dict(_invoke_with_timeout(engine, payload, timeout_s))
+        if cache is not None and ckey is not None:
+            cache[ckey] = dict(metrics)
     except Exception as exc:  # noqa: BLE001 - engines are third-party code; capture, don't crash
         return AnalysisResult(
             analysis=binding.analysis,
@@ -328,6 +527,8 @@ def _run_binding(
             config_ref=binding.config_ref,
             error=f"{type(exc).__name__}: {exc}",
             measured_s=perf_counter() - start,
+            declared_cost_s=declared_cost,
+            rung_index=rung_index,
         )
     return AnalysisResult(
         analysis=binding.analysis,
@@ -337,23 +538,33 @@ def _run_binding(
         config_ref=binding.config_ref,
         metrics=metrics,
         measured_s=perf_counter() - start,
+        declared_cost_s=declared_cost,
+        rung_index=rung_index,
     )
 
 
+def _rank_key(verdict: RequirementVerdict) -> tuple[int, float]:
+    return (verdict.rung_index, verdict.declared_cost_s or 0.0)
+
+
+def _authoritative_verdicts(run: VerificationRun) -> dict[str, RequirementVerdict]:
+    """Highest-fidelity verdict per requirement (by ladder rank & declared cost)."""
+    best: dict[str, RequirementVerdict] = {}
+    for verdict in run.requirements:
+        current = best.get(verdict.requirement_id)
+        if current is None or _rank_key(verdict) >= _rank_key(current):
+            best[verdict.requirement_id] = verdict
+    return best
+
+
 def _best_verdicts(run: VerificationRun) -> dict[str, RequirementVerdict]:
-    """Highest-cost (highest-fidelity) checked verdict per requirement."""
-    cost_by_key = {r.key: r.measured_s or 0.0 for r in run.analyses}
+    """Highest-fidelity checked verdict per requirement (deterministic by ladder rank)."""
     best: dict[str, RequirementVerdict] = {}
     for verdict in run.requirements:
         if verdict.status == "unknown" or verdict.actual is None:
             continue
-        key = f"{verdict.analysis}#{verdict.fidelity or verdict.engine}"
         current = best.get(verdict.requirement_id)
-        if current is None:
-            best[verdict.requirement_id] = verdict
-            continue
-        current_key = f"{current.analysis}#{current.fidelity or current.engine}"
-        if cost_by_key.get(key, 0.0) >= cost_by_key.get(current_key, 0.0):
+        if current is None or _rank_key(verdict) >= _rank_key(current):
             best[verdict.requirement_id] = verdict
     return best
 
@@ -373,7 +584,7 @@ def apply_results(model: Model, run: VerificationRun) -> int:
         requirement = next(
             (
                 el
-                for el in model.elements.values()
+                for el in model.iter_elements(kind=RequirementUsage)
                 if el.declared_short_name == verdict.requirement_id
                 or str(el.element_id) == verdict.requirement_id
             ),

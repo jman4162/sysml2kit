@@ -1,5 +1,78 @@
 # Changelog
 
+## Unreleased (0.5.0)
+
+Hardening, security, and agentic-workflow release.
+
+- **MCP server security & agentic authoring.** All MCP tools now enforce
+  workspace containment (`--workspace` / `SYSML2KIT_WORKSPACE`, default `cwd`,
+  rejecting absolute paths and symlinks outside the root) and offload blocking
+  work via `asyncio.to_thread`. Three new tools complete the agent authoring
+  loop: `model_create`, `model_edit` (atomic batched structured mutations with
+  post-edit validation), and `model_query` (element search, inspection, and
+  change-impact tracing). `requirements_verify` adds multi-file `extra_paths`,
+  `timeout_s`, and `junit`/`markdown`/`csv` report formats. `library_load`
+  discovers libraries through the `sysml2kit.libraries` entry-point group
+  instead of hardcoding `sysml2kit-rf-library`.
+- **Dependency modernization & unpatched parsing.** Upgraded the optional
+  parser backend to `sysmlpy>=0.106.5,<0.107` and retired the global
+  monkey-patch shim (`_sysmlpy_patches.py`); `connect a.pa to b.pb;` endpoints
+  and standard SysML v2 `verification` cases with `objective { verify req; }`
+  now round-trip natively. Widened the MCP extra to `mcp>=1.26,<3` so both
+  MCP SDK 1.x (`FastMCP`) and 2.x (`MCPServer`) work cleanly.
+- **Verification engine correctness & capabilities.** `_best_verdicts` and
+  `VerificationRun.passed` now follow deterministic ladder rank (`rung_index`,
+  `declared_cost_s`) instead of noisy wall-clock `measured_s`. Escalation
+  prioritizes failing requirements first, handles zero thresholds (`>= 0`)
+  instead of assigning `inf`, and iterates across 3+ rungs. Added unit-aware
+  metric checking via `pint`, `modelRef.<dotted>` live attribute-to-payload
+  bindings (with `[unit]` conversion), per-rung `timeout_s`, payload-hash
+  caching, `VerificationCaseUsage` support, and JUnit XML / Markdown / CSV
+  reporters (`--format` on `sysml2kit verify`). CLI `verify` now exits 1 when
+  zero bindings are found unless `--allow-empty` is passed.
+- **Model, writer, parser, and unit fixes.**
+  - `Model.add()` validates ownership atomically and rejects self-cycles;
+    added `Model.reparent()` with cycle checks; `assign_stable_ids()` updates
+    elements and `OpaqueElement.raw` IDs in place so existing handles stay valid.
+  - Fixed boolean attribute parsing (`sysmlpy` `FeatureReferenceExpression`) and
+    rendering (`true`/`false`), string/backslash escaping, SysML v2 reserved
+    keyword quoting in `escape_name()`, `RequirementUsage.definition` output,
+    single-brace `ConstraintUsage` bodies, `doc /* ... */` comment sanitization,
+    scoped typing/subject lookup, `subject s : Type;`, `:>>` metadata syntax,
+    and opaque dependency preservation.
+  - Added `VerificationCaseDefinition`/`VerificationCaseUsage`, missing builder
+    helpers (`interface_def`, `constraint`, `verification_def`, `verification`),
+    and top-level `sysml2kit.load`/`save`/`validate`/`run_verification`.
+  - Fixed RF decibel unit dimensions (`0 dBd == 2.1506 dBi`; `dBi`, `dBc`, and
+    `dBK` no longer alias the same dimension).
+  - `sysml2kit fmt` now refuses to strip `//` and non-doc `/* */` comments
+    unless `--lossy` is passed.
+- **Interchange, queries, validation, graph, views, API client.**
+  - `model_from_json("{}")` raises `InterchangeError` (not `FileNotFoundError`),
+    rejects duplicate IDs and ownership cycles, and preserves `OwningMembership`
+    ownership on `OpaqueElement` re-export.
+  - Added `impact_analysis()`, `trace_summary()`, `S2K011` (`metricKey` checks),
+    `S2K012` (`verificationBinding` checks), `validate(..., rules=..., ignore=...)`,
+    and SARIF 2.1.0 output (`validate --format sarif`). Fixed `S2K004`
+    `AllocateRelationship` checking, `S2K006` `AttributeDefinition.unit`, and
+    scoped DFS ordering in `query.py`.
+  - Switched `to_networkx` to `MultiDiGraph` (preserving parallel edges and
+    connections); fixed Mermaid reserved-ID/collision safety and added
+    `include_untraced=True`.
+  - Added RFC-5988 `Link` pagination, transient retries, URL escaping,
+    `defaultBranch`/`owningProject` modeling, `head_commit(branch=...)`,
+    `query_elements()`, `create_branch()`, and `delete_project()` to
+    `SysMLApiClient`; fixed `api pull` `--url` validation and `api push --create`
+    ambiguity handling.
+  - Wired `sysml2kit.backends` entry-point discovery.
+- **CI, release gating, conformance, metadata.**
+  - Added cross-OS core CI (`ubuntu`, `macos`, `windows`), an all-extras CI job
+    running MCP/YAML/NetworkX/parse with an 85% coverage floor, and gated
+    `release.yml` on full verification + clean-venv wheel smoke tests.
+  - Extended `tools/conformance/run_oracle.py` to validate dynamically generated
+    writer output and run on PRs touching `text/`; refreshed fixtures; fixed
+    `CITATION.cff` email and added `Documentation` URL and `types-PyYAML` hook.
+
 ## 0.4.0 — 2026-08-21
 
 The multi-fidelity release: one analysis, several engines, honest error

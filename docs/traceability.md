@@ -11,6 +11,8 @@ workflow actually asks:
 | Which requirements have no satisfier? | `unsatisfied_requirements(model)` |
 | Which have no verifier? | `unverified_requirements(model)` |
 | What is allocated where? | `allocation_table(model)` |
+| Coverage percentages and gaps? | `trace_summary(model)` |
+| What breaks if I change this element? | `impact_analysis(model, element)` |
 | The whole grid at once? | `trace_matrix(model).render()` |
 
 The four relationship kinds are first-class elements
@@ -26,12 +28,15 @@ builder.allocate(model, source=range_req, target=battery)
 
 ## Handing requirements to an engine: the metricKey convention
 
-A requirement usage that owns attributes `metricKey` (string), `threshold`
-(number with unit), `op` (`>=`, `<=`, `==`, `>`, `<`), and optionally
-`severity` (`must`/`should`/`nice`) is machine-checkable.
-`sysml2kit.interop.extract_requirements` turns each into a `RequirementSpec`
-carrying the threshold in both operator form (`op` + `value`) and bound form
-(`minimum`/`maximum`), plus the satisfy/verify trace as qualified names:
+A requirement usage that owns (or inherits from its `RequirementDefinition`)
+attributes `metricKey` (string), `threshold` (number with unit), `op`
+(`>=`, `<=`, `==`, `>`, `<`), and optionally `severity`
+(`must`/`should`/`nice`) is machine-checkable. Validation rule `S2K011` flags
+malformed `metricKey` requirement attributes (such as boolean thresholds or
+invalid operators). `sysml2kit.interop.extract_requirements` turns each into a
+`RequirementSpec` carrying the threshold in both operator form (`op` + `value`)
+and bound form (`minimum`/`maximum`), plus the satisfy/verify trace as
+qualified names:
 
 ```python
 from sysml2kit.interop import extract_requirements

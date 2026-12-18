@@ -41,11 +41,17 @@ def _encode(value: Any) -> Any:
 def element_to_record(model: Model, element: Element) -> dict[str, Any]:
     """Serialize one element to its interchange record."""
     if isinstance(element, OpaqueElement):
-        return dict(element.raw)
+        record = dict(element.raw)
+        record.setdefault("@id", str(element.element_id))
+        record.setdefault("@type", element.type_name)
+        owner = model.owner.get(element.element_id)
+        if owner is not None and "owningRelatedElement" not in record:
+            record["owningRelatedElement"] = {"@id": str(owner)}
+        return record
     type_name = CLASS_TO_TYPE.get(type(element))
     if type_name is None:
         raise TypeError(f"no @type mapping for {type(element).__name__}")
-    record: dict[str, Any] = {"@id": str(element.element_id), "@type": type_name}
+    record = {"@id": str(element.element_id), "@type": type_name}
     owner = model.owner.get(element.element_id)
     if owner is not None:
         record["owningRelatedElement"] = {"@id": str(owner)}
@@ -69,5 +75,5 @@ def model_to_json(model: Model) -> list[dict[str, Any]]:
 
 
 def write_json(model: Model, path: str | Path) -> None:
-    """Write the model to a JSON file with a trailing newline."""
-    Path(path).write_text(json.dumps(model_to_json(model), indent=2) + "\n")
+    """Write the model to a JSON file (UTF-8) with a trailing newline."""
+    Path(path).write_text(json.dumps(model_to_json(model), indent=2) + "\n", encoding="utf-8")

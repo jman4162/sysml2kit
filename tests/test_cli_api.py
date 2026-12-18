@@ -105,3 +105,26 @@ def test_api_commits():
     assert result.exit_code == 0, result.output
     assert "c1" in result.output
     assert "first" in result.output
+
+
+@respx.mock
+def test_api_push_create_does_not_duplicate_ambiguous_name(tmp_path, vehicle):
+    model_file = tmp_path / "m.json"
+    model_file.write_text(json.dumps(model_to_json(vehicle)), encoding="utf-8")
+    respx.get(f"{BASE}/projects").mock(
+        return_value=httpx.Response(
+            200, json=[{"@id": "p1", "name": "Dup"}, {"@id": "p2", "name": "Dup"}]
+        )
+    )
+    result = runner.invoke(
+        app, ["api", "push", str(model_file), "--project", "Dup", "--create", "--url", BASE]
+    )
+    assert result.exit_code == 2
+    assert "ambiguous" in result.output
+
+
+def test_api_pull_requires_url(monkeypatch):
+    monkeypatch.delenv("SYSML2KIT_API_URL", raising=False)
+    result = runner.invoke(app, ["api", "pull", "Demo"])
+    assert result.exit_code == 2
+    assert "SYSML2KIT_API_URL" in result.output

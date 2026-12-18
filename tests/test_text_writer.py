@@ -49,3 +49,28 @@ def test_connection_uses_relative_paths(vehicle: Model):
 def test_write_package_scopes_output(vehicle: Model):
     pkg = vehicle.find(name="Vehicle")[0]
     assert write_package(vehicle, pkg) == write_model(vehicle)
+
+
+def test_reserved_keyword_and_comment_and_constraint_rendering():
+    model = Model()
+    pkg = builder.pkg(model, "Pkg", doc="Safe */ comment")
+    rdef = builder.req_def(model, "GainReq", owner=pkg)
+    part = builder.part(model, "state", owner=pkg)
+    builder.attr(model, "enabled", True, owner=part)
+    req = builder.req(model, "R1", "MinGain", owner=pkg, definition=rdef, text="Check */ text")
+    builder.constraint(model, "Bound", "enabled == true", owner=req)
+    vdef = builder.verification_def(model, "BenchDef", owner=pkg)
+    builder.verification(model, "bench", owner=pkg, definition=vdef, subject=part)
+    out = write_model(model)
+    assert "part 'state'" in out
+    assert "attribute enabled = true;" in out
+    assert "requirement <R1> MinGain : GainReq {" in out
+    assert "constraint Bound {\n            enabled == true\n        }" in out
+    assert "verification def BenchDef;" in out
+    assert "verification bench : BenchDef {" in out
+    assert "Safe * / comment" in out
+    assert "Check * / text" in out
+
+
+def test_empty_model_renders_empty_string():
+    assert write_model(Model()) == ""

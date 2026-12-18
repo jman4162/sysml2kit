@@ -8,7 +8,12 @@ serialize under the closest standard names with a simplified
 
 from __future__ import annotations
 
-from sysml2kit.model.analysis import AnalysisCaseDefinition, AnalysisCaseUsage
+from sysml2kit.model.analysis import (
+    AnalysisCaseDefinition,
+    AnalysisCaseUsage,
+    VerificationCaseDefinition,
+    VerificationCaseUsage,
+)
 from sysml2kit.model.base import Element
 from sysml2kit.model.metadata import MetadataDefinition, MetadataUsage
 from sysml2kit.model.relations import (
@@ -34,6 +39,17 @@ from sysml2kit.model.structure import (
     PortUsage,
 )
 
+#: Standard Systems Modeling API / KerML structural and envelope ``@type`` names.
+OWNING_MEMBERSHIP_TYPE = "OwningMembership"
+DEPENDENCY_TYPE = "Dependency"
+VERIFY_REQUIREMENT_TYPE = "VerifyRequirementUsage"
+DERIVE_REQUIREMENT_TYPE = "DeriveRequirementUsage"
+PROJECT_TYPE = "Project"
+BRANCH_TYPE = "Branch"
+COMMIT_TYPE = "Commit"
+DATA_VERSION_TYPE = "DataVersion"
+QUERY_TYPE = "Query"
+
 #: Class -> interchange ``@type`` string.
 CLASS_TO_TYPE: dict[type[Element], str] = {
     Package: "Package",
@@ -50,11 +66,13 @@ CLASS_TO_TYPE: dict[type[Element], str] = {
     ConstraintUsage: "ConstraintUsage",
     AnalysisCaseDefinition: "AnalysisCaseDefinition",
     AnalysisCaseUsage: "AnalysisCaseUsage",
+    VerificationCaseDefinition: "VerificationCaseDefinition",
+    VerificationCaseUsage: "VerificationCaseUsage",
     MetadataDefinition: "MetadataDefinition",
     MetadataUsage: "MetadataUsage",
     SatisfyRelationship: "SatisfyRequirementUsage",
-    VerifyRelationship: "VerifyRequirementUsage",
-    DeriveRelationship: "DeriveRequirementUsage",
+    VerifyRelationship: VERIFY_REQUIREMENT_TYPE,
+    DeriveRelationship: DERIVE_REQUIREMENT_TYPE,
     AllocateRelationship: "AllocationUsage",
 }
 

@@ -1,8 +1,10 @@
 """Unit-string helpers backed by pint.
 
 Models store units as text (round-trip fidelity with the textual notation);
-these helpers check and convert them. A few decibel spellings common in
-engineering practice are registered on top of pint's defaults.
+these helpers check and convert them. Referenced decibel spellings common in
+RF engineering are registered with distinct dimensions so incompatible
+references (e.g. ``dBi`` vs ``dBK``) cannot convert silently, while ``dBd``
+and ``dBi`` convert with the 2.1506 dB half-wave dipole gain offset.
 """
 
 from __future__ import annotations
@@ -10,22 +12,21 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Any
 
-import pint
-
 _EXTRA_DEFINITIONS = (
-    # Referenced-quantity decibels: dimensionally plain decibels; the reference
-    # (isotropic antenna, dipole, carrier, per-kelvin) is bookkeeping the model
-    # keeps in the unit text.
-    "dBi = decibel",
-    "dBd = decibel",
-    "dBc = decibel",
-    "dBK = decibel",
+    # Distinct dimensions prevent silent cross-conversion between unrelated
+    # referenced decibel quantities (antenna gain vs carrier ratio vs temp).
+    "dBi = [rf_antenna_gain_db]",
+    "dBd = dBi; offset: 2.1506",
+    "dBc = [rf_carrier_ratio_db]",
+    "dBK = [rf_temp_ratio_db]",
 )
 
 
 @lru_cache(maxsize=1)
 def registry() -> Any:
-    """Return the shared pint unit registry (created on first use)."""
+    """Return the shared pint unit registry (created lazily on first use)."""
+    import pint
+
     reg: Any = pint.UnitRegistry()
     for definition in _EXTRA_DEFINITIONS:
         reg.define(definition)
@@ -50,9 +51,16 @@ def is_valid_unit(text: str) -> bool:
 
 
 def convert(value: float, from_unit: str, to_unit: str) -> float:
-    """Convert a value between two unit texts."""
-    quantity = registry().Quantity(value, parse_unit(from_unit))
-    return float(quantity.to(parse_unit(to_unit)).magnitude)
+    """Convert a value between two unit texts; raises ValueError if incompatible."""
+    src = parse_unit(from_unit)
+    dst = parse_unit(to_unit)
+    if src == dst:
+        return float(value)
+    try:
+        quantity = registry().Quantity(value, src)
+        return float(quantity.to(dst).magnitude)
+    except Exception as exc:
+        raise ValueError(f"cannot convert {from_unit!r} to {to_unit!r}: {exc}") from exc
 
 
 def check_dimensionality(unit_a: str, unit_b: str) -> bool:

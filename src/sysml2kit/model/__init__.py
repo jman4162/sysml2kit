@@ -1,6 +1,11 @@
 """The sysml2kit object model: the pragmatic profile plus the Model container."""
 
-from sysml2kit.model.analysis import AnalysisCaseDefinition, AnalysisCaseUsage
+from sysml2kit.model.analysis import (
+    AnalysisCaseDefinition,
+    AnalysisCaseUsage,
+    VerificationCaseDefinition,
+    VerificationCaseUsage,
+)
 from sysml2kit.model.base import Element, OpaqueElement, Ref, Relationship
 from sysml2kit.model.container import STABLE_ID_NAMESPACE, Model
 from sysml2kit.model.metadata import MetadataDefinition, MetadataUsage
@@ -55,5 +60,7 @@ __all__ = [
     "RequirementDefinition",
     "RequirementUsage",
     "SatisfyRelationship",
+    "VerificationCaseDefinition",
+    "VerificationCaseUsage",
     "VerifyRelationship",
 ]

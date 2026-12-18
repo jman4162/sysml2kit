@@ -143,3 +143,17 @@ def test_fmt_accepts_named_dependency_and_metadata(tmp_path):
     out = f.read_text()
     assert "dependency verify_1 from ana to A;" in out
     assert 'engine = "fake";' in out
+
+
+def test_fmt_refuses_silently_deleting_comments(tmp_path):
+    src = "package P {\n    // IMPORTANT INVARIANT: keep this comment\n    part b;\n}\n"
+    f = tmp_path / "commented.sysml"
+    f.write_text(src, encoding="utf-8")
+    result = runner.invoke(app, ["fmt", str(f)])
+    assert result.exit_code == 1
+    assert "comments" in result.output
+    assert f.read_text(encoding="utf-8") == src  # untouched without --lossy
+
+    override = runner.invoke(app, ["fmt", str(f), "--lossy"])
+    assert override.exit_code == 0
+    assert "//" not in f.read_text(encoding="utf-8")
