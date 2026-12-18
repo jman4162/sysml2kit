@@ -17,6 +17,13 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
+from sysml2kit.backends._expressions import (
+    UnsupportedExpressionError,
+    appears_in,
+    literal_operand,
+    render,
+    squash,
+)
 from sysml2kit.model.analysis import (
     AnalysisCaseDefinition,
     AnalysisCaseUsage,
@@ -188,9 +195,9 @@ def _attribute_value(node: dict[str, Any]) -> AttributeValue | None:
     value_part = _first(node, "ValuePart", skip_keys=frozenset({"body"}))
     if value_part is None:
         return None
-    unary = _first(value_part, "UnaryExpression")
-    unary_op = unary.get("operator") if isinstance(unary, dict) else None
-    primary = _first(unary if unary is not None else value_part, "PrimaryExpression")
+    unary = literal_operand(_first(value_part, "OwnedExpression"))
+    unary_op = unary.get("operator") if unary is not None else None
+    primary = _first(unary, "PrimaryExpression") if unary is not None else None
     literal: bool | int | float | str | None = None
     unit: str | None = None
     if primary is not None:
@@ -229,34 +236,10 @@ def _attribute_value(node: dict[str, Any]) -> AttributeValue | None:
             if qualified and qualified.get("names"):
                 unit = "::".join(qualified["names"])
     if literal is None:
-        # Non-literal expression: keep the raw text so nothing silently vanishes.
-        text = _dump_text(value_part)
-        if not text:
-            return None
-        literal = text
+        # An AttributeValue holds a literal. Storing part of an expression, or
+        # its text as a string, would give the attribute a value nobody wrote.
+        return None
     return AttributeValue(value=literal, unit=unit)
-
-
-def _dump_text(node: Any) -> str:
-    """Best-effort source-ish text for an expression subtree."""
-    pieces: list[str] = []
-
-    def walk(item: Any) -> None:
-        if isinstance(item, dict):
-            if item.get("name") == "QualifiedName" and item.get("names"):
-                pieces.append("::".join(str(n) for n in item["names"]))
-                return
-            if "value" in item and not isinstance(item["value"], dict | list):
-                pieces.append(str(item["value"]))
-            for key, value in item.items():
-                if key != "name":
-                    walk(value)
-        elif isinstance(item, list):
-            for sub in item:
-                walk(sub)
-
-    walk(node)
-    return " ".join(dict.fromkeys(pieces))
 
 
 def _doc_texts(node: dict[str, Any]) -> list[str]:
@@ -357,23 +340,50 @@ def grammar_signature(text: str) -> dict[str, int]:
     ``fmt`` compares signatures of input and output: a construct the model
     layer cannot represent (a state machine, say) still appears here, so
     dropping it shows up as a count mismatch even though ``diff_models``
-    cannot see it.
+    cannot see it. Operators, literals, and feature references are counted
+    too, so a dropped or altered expression is also a mismatch.
     """
     sysmlpy = _require_sysmlpy()
     raw = sysmlpy.load_grammar_antlr(text)
     counts: dict[str, int] = {}
 
+    def count(kind: str) -> None:
+        counts[kind] = counts.get(kind, 0) + 1
+
+    def count_expression(node: dict[str, Any], node_name: Any) -> None:
+        operators = node.get("operator") or []
+        for operator in [operators] if isinstance(operators, str) else operators:
+            count(f"operator {operator}")
+        if isinstance(node_name, str) and node_name.startswith("Literal"):
+            count("literal")
+        elif node_name == "FeatureReferenceExpression":
+            names = (_first(node, "QualifiedName") or {}).get("names") or []
+            text = str(names[0]).strip() if len(names) == 1 else ""
+            if _QUANTITY_LITERAL_RE.match(text):
+                # Signed and scientific quantities arrive as one raw name; count
+                # them like `5.0 [kg]`, since the writer may respell the number.
+                count("literal")
+                count("operator [")
+                if text.startswith("-"):
+                    count("operator -")
+            elif text in ("true", "false"):
+                count("literal")
+            else:
+                count("feature reference")
+
     def walk(node: Any) -> None:
         if isinstance(node, dict):
             node_name = node.get("name")
+            count_expression(node, node_name)
+            unit_operand = node_name == "PrimaryExpression" and node.get("operator") == ["["]
             if (
                 isinstance(node_name, str)
                 and node_name not in _SIGNATURE_EXCLUDE
                 and (node_name.endswith(("Usage", "Definition")) or node_name in _SIGNATURE_EXTRA)
             ):
-                counts[node_name] = counts.get(node_name, 0) + 1
+                count(node_name)
             for key, value in node.items():
-                if key != "name":
+                if key != "name" and not (unit_operand and key == "operand"):
                     walk(value)
         elif isinstance(node, list):
             for item in node:
@@ -488,6 +498,7 @@ class SysmlpyBackend:
 
         model = Model()
         state = _WalkState()
+        state.squashed_source = squash(text)
         self._walk(raw, model, owner=None, state=state)
         _resolve(model, state)
         return model
@@ -500,10 +511,12 @@ class SysmlpyBackend:
         from sysml2kit.backends.protocol import ParseError
 
         for path in paths:
+            text = path.read_text(encoding="utf-8")
             try:
-                raw = sysmlpy.load_grammar_antlr(path.read_text(encoding="utf-8"))
+                raw = sysmlpy.load_grammar_antlr(text)
             except sysmlpy.SysMLSyntaxError as exc:
                 raise ParseError(str(exc), filename=str(path)) from exc
+            state.squashed_source = squash(text)
             self._walk(raw, model, owner=None, state=state)
         _resolve(model, state)
         return model
@@ -644,12 +657,12 @@ class SysmlpyBackend:
             kwargs["multiplicity"] = _multiplicity_text(node)
         if cls is AttributeUsage:
             kwargs["value"] = _attribute_value(node)
+            if kwargs["value"] is None and _first(node, "ValuePart", skip_keys=frozenset({"body"})):
+                logger.warning("attribute %r: non-literal value expression dropped", declared)
         if cls is ConstraintUsage:
             expr_node = _first(node.get("body"), "OwnedExpression")
             if expr_node is not None:
-                expr_text = _dump_text(expr_node)
-                if expr_text:
-                    kwargs["expression"] = expr_text
+                kwargs["expression"] = _constraint_expression(expr_node, declared, state)
 
         element = cls(**{k: v for k, v in kwargs.items() if v is not None})
         model.add(element, owner=owner)
@@ -669,6 +682,19 @@ class SysmlpyBackend:
         return element
 
 
+def _constraint_expression(node: Any, name: str | None, state: _WalkState) -> str | None:
+    """Return a constraint body's text, or None when it cannot be kept exactly."""
+    try:
+        text = render(node)
+    except UnsupportedExpressionError as exc:
+        logger.warning("constraint %r: expression dropped, unsupported %s", name, exc)
+        return None
+    if not appears_in(text, state.squashed_source):
+        logger.warning("constraint %r: expression dropped, could not be kept exactly", name)
+        return None
+    return text
+
+
 def seg_split(name: str) -> list[str]:
     """Split a possibly dotted feature-chain segment into name parts."""
     return name.split(".")
@@ -676,6 +702,8 @@ def seg_split(name: str) -> list[str]:
 
 class _WalkState:
     def __init__(self) -> None:
+        #: The current file without whitespace, to check rendered expressions.
+        self.squashed_source = ""
         self.typings: list[tuple[Element, list[str]]] = []
         self.subjects: list[tuple[Element, list[str]]] = []
         self.satisfies: list[tuple[Element | None, list[str], list[str]]] = []

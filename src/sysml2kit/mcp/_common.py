@@ -43,14 +43,34 @@ def load_model_files(path_texts: Sequence[str]) -> tuple[Model, Path]:
     return get_backend("sysmlpy").parse_files(resolved), resolved[0]
 
 
+def _refuse_lossy_overwrite(path: Path) -> None:
+    if path.suffix != ".sysml" or not path.exists():
+        return
+    from sysml2kit.backends.fidelity import check_rewrite
+
+    losses = check_rewrite(path.read_text(encoding="utf-8"), filename=str(path)).losses
+    if losses:
+        raise ValueError(
+            f"refusing to overwrite {path.name}: rewriting it would lose content "
+            f"({'; '.join(losses)}). Write to a different path to keep the original."
+        )
+
+
 def save_model_file(
     model: Model,
     out_text: str,
     *,
     fmt: Literal["auto", "json", "sysml"] = "auto",
     stable_ids: bool = False,
+    inputs: Sequence[str] = (),
+    allow_lossy: bool = False,
 ) -> Path:
-    """Save a model inside the active workspace (UTF-8)."""
+    """Save a model inside the active workspace (UTF-8).
+
+    ``inputs`` names the files the model was loaded from. Overwriting one of
+    them with ``.sysml`` text is refused when the file holds content the model
+    cannot represent, unless ``allow_lossy`` is set.
+    """
     out_path = resolve_path(out_text)
     if stable_ids:
         model.assign_stable_ids()
@@ -70,6 +90,8 @@ def save_model_file(
     elif resolved_fmt == "sysml":
         from sysml2kit.text import write_file
 
+        if not allow_lossy and out_path in [resolve_path(p) for p in inputs]:
+            _refuse_lossy_overwrite(out_path)
         write_file(model, out_path)
     else:
         raise ValueError("format must be 'json', 'sysml', or 'auto'")

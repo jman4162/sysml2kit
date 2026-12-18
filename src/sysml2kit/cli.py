@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, NoReturn
 
@@ -34,11 +33,6 @@ TokenOption = Annotated[
     str | None,
     typer.Option("--token", envvar="SYSML2KIT_API_TOKEN", help="Bearer token."),
 ]
-
-_LINE_COMMENT_RE = re.compile(r'(?:"(?:\\.|[^"])*"|\'(?:\\.|[^\'])*\')|(//[^\n]*)')
-_NON_DOC_BLOCK_COMMENT_RE = re.compile(
-    r'(?:"(?:\\.|[^"])*"|\'(?:\\.|[^\'])*\')|(?<!\bdoc\s)(/\*[\s\S]*?\*/)'
-)
 
 
 def _fail(message: str, *, code: int = 1) -> NoReturn:
@@ -544,15 +538,6 @@ def verify(
         raise typer.Exit(code=1)
 
 
-def _count_non_doc_comments(text: str) -> int:
-    """Count standalone ``//`` and non-``doc`` ``/* ... */`` comments outside strings."""
-    line_comments = sum(1 for m in _LINE_COMMENT_RE.finditer(text) if m.group(1) is not None)
-    block_comments = sum(
-        1 for m in _NON_DOC_BLOCK_COMMENT_RE.finditer(text) if m.group(1) is not None
-    )
-    return line_comments + block_comments
-
-
 @app.command()
 def fmt(
     file: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
@@ -576,37 +561,16 @@ def fmt(
     """
     if file.suffix != ".sysml":
         raise typer.BadParameter("fmt operates on .sysml files")
-    from sysml2kit.backends import ParseError, get_backend
-    from sysml2kit.backends.sysmlpy import grammar_signature
-    from sysml2kit.diff import diff_models, render_diff
-    from sysml2kit.text import write_model
+    from sysml2kit.backends import ParseError
+    from sysml2kit.backends.fidelity import check_rewrite
 
     source = file.read_text(encoding="utf-8")
     try:
-        backend = get_backend("sysmlpy")
-        model = backend.parse(source, filename=str(file))
-        formatted = write_model(model)
-        before, after = grammar_signature(source), grammar_signature(formatted)
-        reparsed = backend.parse(formatted)
+        rewrite = check_rewrite(source, filename=str(file))
     except (ImportError, ParseError, ValueError) as exc:
         _fail(str(exc))
+    formatted, losses = rewrite.formatted, rewrite.losses
 
-    losses: list[str] = []
-    for kind in sorted(set(before) | set(after)):
-        if before.get(kind, 0) != after.get(kind, 0):
-            losses.append(f"{kind}: {before.get(kind, 0)} -> {after.get(kind, 0)}")
-    comments_before = _count_non_doc_comments(source)
-    comments_after = _count_non_doc_comments(formatted)
-    if comments_before != comments_after:
-        losses.append(f"comments: {comments_before} -> {comments_after}")
-    for keyword in ("dependency", "metadata", "satisfy", "allocate"):
-        n_before = len(re.findall(rf"\b{keyword}\b", source))
-        n_after = len(re.findall(rf"\b{keyword}\b", formatted))
-        if n_before != n_after:
-            losses.append(f"'{keyword}' statements: {n_before} -> {n_after}")
-    entries = diff_models(model, reparsed, by_name=True)
-    if entries:
-        losses.append(render_diff(entries))
     if losses and not lossy:
         typer.echo(f"{file}: refusing to format, the rewrite would change content:")
         for loss in losses:

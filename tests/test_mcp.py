@@ -323,3 +323,78 @@ def test_run_server_dispatch_mcp1_and_mcp2(monkeypatch, tmp_path):
     monkeypatch.setattr(mcp_server, "_get_server", lambda: FakeMcp1())
     mcp_server.run_server("streamable-http", workspace=tmp_path, host="127.0.0.1", port=9002)
     assert calls[-1] == ("v1", "streamable-http", "127.0.0.1", 9002)
+
+
+def documented_edit_ops():
+    tool = next(t for t in asyncio.run(get_mcp().list_tools()) if t.name == "model_edit")
+    schema = getattr(tool, "input_schema", None) or tool.inputSchema
+    description = schema["properties"]["operations_json"]["description"]
+    listing = description.split("(", 1)[1].split(")", 1)[0]
+    return [item.strip() for item in listing.split(",")]
+
+
+def test_every_documented_edit_op_is_implemented(vehicle):
+    ops = documented_edit_ops()
+    assert "add_package" in ops
+    unknown = []
+    for op in ops:
+        # Most ops fail here for lack of arguments; only an op the dispatcher
+        # does not know reports "unknown edit op".
+        try:
+            tools_model._apply_edit_operation(vehicle, {"op": op})
+        except (KeyError, ValueError) as exc:
+            if "unknown edit op" in str(exc):
+                unknown.append(op)
+    assert unknown == []
+
+
+HAND_WRITTEN = """package P {
+    // design note worth keeping
+    part def A;
+    part a : A;
+    state def Modes;
+}
+"""
+
+
+@pytest.mark.parse
+def test_model_edit_refuses_to_delete_content_in_place(tmp_path):
+    pytest.importorskip("sysmlpy")
+    path = tmp_path / "m.sysml"
+    path.write_text(HAND_WRITTEN, encoding="utf-8")
+    ops = json.dumps([{"op": "add_part", "name": "b", "owner": "P"}])
+
+    refused = asyncio.run(tools_model.model_edit(str(path), ops))
+    assert refused["status"] == "failed"
+    assert "comments" in refused["error"]
+    assert "StateDefinition" in refused["error"]
+    assert path.read_text(encoding="utf-8") == HAND_WRITTEN
+
+    elsewhere = asyncio.run(tools_model.model_edit(str(path), ops, out="edited.sysml"))
+    assert elsewhere["status"] == "ok"
+    assert path.read_text(encoding="utf-8") == HAND_WRITTEN
+
+    forced = asyncio.run(tools_model.model_edit(str(path), ops, allow_lossy=True))
+    assert forced["status"] == "ok"
+    assert "part b;" in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parse
+def test_model_edit_updates_a_lossless_file_in_place(tmp_path):
+    pytest.importorskip("sysmlpy")
+    path = tmp_path / "m.sysml"
+    path.write_text("package P {\n    part a;\n}\n", encoding="utf-8")
+    ops = json.dumps([{"op": "add_part", "name": "b", "owner": "P"}])
+    result = asyncio.run(tools_model.model_edit(str(path), ops))
+    assert result["status"] == "ok"
+    assert "part b;" in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parse
+def test_model_export_refuses_to_delete_content_over_its_input(tmp_path):
+    pytest.importorskip("sysmlpy")
+    path = tmp_path / "m.sysml"
+    path.write_text(HAND_WRITTEN, encoding="utf-8")
+    refused = asyncio.run(tools_model.model_export(str(path), str(path), to="sysml"))
+    assert refused["status"] == "failed"
+    assert path.read_text(encoding="utf-8") == HAND_WRITTEN

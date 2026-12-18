@@ -400,3 +400,75 @@ def test_backend_entry_point_registration():
     register_backend("dummy-test", DummyBackend)
     assert "dummy-test" in available_backends()
     assert get_backend("dummy-test").name == "dummy-test"
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "enabled",
+        "not enabled",
+        "gain >= 15.0",
+        "a + b - c <= d * 2",
+        "(a + b) * c > 1",
+        "a == 1 and b != 2 or c",
+        "a ** 2 > 1",
+        "a implies b",
+        "a or b xor c",
+        "a and (b or not c)",
+        "x.gain >= 2",
+        "Lib::limit >= 1",
+        'name == "x"',
+        "-a < b",
+        "mass <= 5.0 [kg]",
+    ],
+)
+def test_constraint_expression_survives_exactly(expression):
+    model = parse(f"package P {{ constraint c {{ {expression} }} }}")
+    assert model.find(name="c")[0].expression == expression  # type: ignore[attr-defined]
+    again = parse(write_model(model))
+    assert again.find(name="c")[0].expression == expression  # type: ignore[attr-defined]
+
+
+def test_unsupported_constraint_expression_is_dropped_with_a_warning(caplog):
+    model = parse("package P { constraint c { f(a, b) > 1 } }")
+    assert model.find(name="c")[0].expression is None  # type: ignore[attr-defined]
+    assert "expression" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["a + 2.0", "a", "not a", "1.0 + 2.0", "2 * 3", "true and false", "5 [kg] * 2", '"a" + "b"'],
+)
+def test_non_literal_attribute_value_is_not_turned_into_a_string(expression, caplog):
+    model = parse(f"package P {{ attribute a = 1.0; attribute b = {expression}; }}")
+    b = model.find(name="b")[0]
+    assert isinstance(b, AttributeUsage)
+    assert b.value is None
+    assert "expression" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("text", "value", "unit"),
+    [
+        ("-5", -5, None),
+        ("(1.0)", 1.0, None),
+        ("-16.0 [dB]", -16.0, "dB"),
+        ("1.5e-3 [m/s]", 0.0015, "m/s"),
+        ("not true", False, None),
+    ],
+)
+def test_literal_attribute_values_still_parse(text, value, unit):
+    model = parse(f"package P {{ attribute b = {text}; }}")
+    parsed = model.find(name="b")[0].value  # type: ignore[attr-defined]
+    assert (parsed.value, parsed.unit) == (value, unit)
+
+
+def test_constraint_expression_in_a_multi_file_parse(tmp_path):
+    paths = []
+    for name, expression in (("A", "x >= 1"), ("B", "y <= 2")):
+        path = tmp_path / f"{name}.sysml"
+        path.write_text(f"package {name} {{ constraint c {{ {expression} }} }}", encoding="utf-8")
+        paths.append(path)
+    model = backend.parse_files(paths)
+    found = {model.qualified_name(c): c.expression for c in model.find(name="c")}  # type: ignore[attr-defined]
+    assert found == {"A::c": "x >= 1", "B::c": "y <= 2"}
